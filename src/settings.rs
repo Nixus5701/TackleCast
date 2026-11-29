@@ -72,6 +72,9 @@ pub struct MonitorSleepSettings {
     /// Only while TackleCast is fullscreen.
     pub fullscreen_only: bool,
     pub method: SleepMethod,
+    /// Close Twinkle Tray while darkening (it turns the brightness back up)
+    /// and start it again on exit.
+    pub close_twinkle_tray: bool,
 }
 
 /// How the other monitors are darkened (see `monitor_sleep`).
@@ -106,7 +109,7 @@ impl MonitorSleepSettings {
 
 impl Default for MonitorSleepSettings {
     fn default() -> Self {
-        Self { enabled: false, delay_secs: 10, fullscreen_only: true, method: SleepMethod::Blackout }
+        Self { enabled: false, delay_secs: 10, fullscreen_only: true, method: SleepMethod::Blackout, close_twinkle_tray: true }
     }
 }
 
@@ -506,6 +509,7 @@ mod tests {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.monitor_sleep, MonitorSleepSettings {
             enabled: false, delay_secs: 10, fullscreen_only: true, method: SleepMethod::Blackout,
+            close_twinkle_tray: true,
         });
         let saved: Settings = serde_json::from_str(r#"{"monitor_sleep":{"enabled":true,"delay_secs":5}}"#).unwrap();
         assert!(saved.monitor_sleep.enabled && saved.monitor_sleep.fullscreen_only);

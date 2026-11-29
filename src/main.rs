@@ -25,6 +25,7 @@ mod frame_storage;
 mod rtx_vsr;
 mod settings;
 mod triple_buffer;
+mod twinkle_tray;
 mod ui;
 #[cfg(windows)]
 mod window_icon;
@@ -788,7 +789,7 @@ impl App {
                     self.monitor_sleep_status = "No other monitors connected".to_owned();
                 } else {
                     info!("darkening {} other monitor(s) ({:?})", others.len(), config.method);
-                    self.monitor_sleeper.sleep(others, config.method);
+                    self.monitor_sleeper.sleep(others, config.method, config.close_twinkle_tray);
                 }
             }
         }

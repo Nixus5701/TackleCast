@@ -557,6 +557,11 @@ fn draw_menu(
                                         ui.selectable_value(&mut sleep.method, method, method.label());
                                     }
                                 });
+                            ui.add(Checkbox::new(
+                                &mut sleep.close_twinkle_tray,
+                                RichText::new("Close Twinkle Tray").color(COLOR_TEXT_PRIMARY),
+                            ))
+                            .on_hover_text("Twinkle Tray turns darkened monitors back up when it re-applies its own brightness. With this on, TackleCast closes Twinkle Tray the first time it darkens the other monitors and starts it again when TackleCast exits. Does nothing if Twinkle Tray isn't running.");
                             if !monitor_sleep_status.is_empty() {
                                 ui.label(RichText::new(monitor_sleep_status).small().color(COLOR_TEXT_SECONDARY));
                             }

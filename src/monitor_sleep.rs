@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::twinkle_tray::TwinkleTray;
+
 pub use crate::settings::SleepMethod;
 
 /// A monitor as winit reports it: HMONITOR, device name and desktop rectangle
@@ -47,7 +49,8 @@ pub struct MonitorId {
 }
 
 enum Command {
-    Sleep(Vec<MonitorId>, SleepMethod),
+    /// Monitors, method, and whether to close Twinkle Tray first.
+    Sleep(Vec<MonitorId>, SleepMethod, bool),
     WakeAll,
     Quit,
 }
@@ -99,8 +102,10 @@ impl MonitorSleeper {
         Self { commands, status, worker }
     }
 
-    pub fn sleep(&self, monitors: Vec<MonitorId>, method: SleepMethod) {
-        let _ = self.commands.send(Command::Sleep(monitors, method));
+    /// Darkens `monitors`. With `close_twinkle_tray`, Twinkle Tray is closed
+    /// first (once per session) and started again when TackleCast exits.
+    pub fn sleep(&self, monitors: Vec<MonitorId>, method: SleepMethod, close_twinkle_tray: bool) {
+        let _ = self.commands.send(Command::Sleep(monitors, method, close_twinkle_tray));
     }
 
     pub fn wake_all(&self) {
@@ -138,6 +143,7 @@ impl Drop for MonitorSleeper {
 
 fn run(commands: Receiver<Command>, status: Sender<String>, restore_file: PathBuf) {
     restore_leftovers(&restore_file);
+    let mut twinkle_tray = TwinkleTray::new(restore_file.with_file_name("tacklecast_twinkle_restore.json"));
     let mut darkened: Vec<Darkened> = Vec::new();
     let mut saved: Vec<SavedBrightness> = Vec::new();
     let mut next_check = Instant::now() + BRIGHTNESS_CHECK;
@@ -156,11 +162,15 @@ fn run(commands: Receiver<Command>, status: Sender<String>, restore_file: PathBu
         }
         match command {
             None => {}
-            Some(Command::Sleep(monitors, method)) => {
+            Some(Command::Sleep(monitors, method, close_twinkle_tray)) => {
                 resets_logged = 0;
                 next_check = Instant::now() + BRIGHTNESS_CHECK;
                 let mut done = 0;
                 let mut notes = Vec::new();
+                // Before dimming, so it can't turn the brightness back up.
+                if close_twinkle_tray {
+                    notes.extend(twinkle_tray.close());
+                }
                 for monitor in monitors {
                     match darken(&monitor, method, &mut saved) {
                         Ok((window, note)) => {
@@ -219,6 +229,8 @@ fn run(commands: Receiver<Command>, status: Sender<String>, restore_file: PathBu
             Some(Command::Quit) => break,
         }
     }
+    // After the brightness was restored (WakeAll comes before Quit).
+    twinkle_tray.relaunch();
 }
 
 /// Darkens one monitor. Returns the black window (blackout) and an optional
