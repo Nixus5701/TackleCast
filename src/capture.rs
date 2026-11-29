@@ -363,6 +363,12 @@ impl CaptureThread {
         self.negotiated_rx.try_iter().last()
     }
 
+    /// True once the capture thread has ended (device lost or every open
+    /// attempt failed).
+    pub fn is_finished(&self) -> bool {
+        self.join_handle.as_ref().is_none_or(|handle| handle.is_finished())
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         let Some(join_handle) = self.join_handle.take() else {

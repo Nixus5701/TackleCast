@@ -364,11 +364,19 @@ fn draw_menu(
                             fps_mode_combo(&mut columns[1], &mut draft.fps_mode);
                         });
 
-                        ui.add(Checkbox::new(
-                            &mut draft.ultra_low_latency,
-                            RichText::new("Ultra Low Latency").strong().color(COLOR_ACCENT),
-                        ))
-                        .on_hover_text("Forces the lowest-latency tear-free configuration. Locked settings are greyed out; your own choices come back when you untick this.");
+                        ui.horizontal(|ui| {
+                            ui.add(Checkbox::new(
+                                &mut draft.ultra_low_latency,
+                                RichText::new("Ultra Low Latency").strong().color(COLOR_ACCENT),
+                            ))
+                            .on_hover_text("Forces the lowest-latency tear-free configuration. Locked settings are greyed out; your own choices come back when you untick this.");
+                            ui.add_space(24.0);
+                            ui.add(Checkbox::new(
+                                &mut draft.launch_fullscreen,
+                                RichText::new("Launch in Fullscreen").color(COLOR_TEXT_PRIMARY),
+                            ))
+                            .on_hover_text("Start TackleCast in fullscreen. F11 still switches between window and fullscreen.");
+                        });
                         let locked = draft.ultra_low_latency;
                         if locked {
                             ui.label(RichText::new(format!("Locked: {}.", crate::settings::ULTRA_LOW_LATENCY_LOCKS)).small().color(COLOR_TEXT_SECONDARY));
@@ -517,6 +525,12 @@ fn draw_menu(
                                     .color(COLOR_TEXT_PRIMARY),
                             ));
                         }
+
+                        ui.add(Checkbox::new(
+                            &mut draft.high_gpu_priority,
+                            RichText::new("High GPU Priority").color(COLOR_TEXT_PRIMARY),
+                        ))
+                        .on_hover_text("Asks Windows to schedule TackleCast's GPU work ahead of other programs (browser video, Discord, OBS, games). Helps only when something else is using the GPU.");
 
                         let sleep = &mut draft.monitor_sleep;
                         ui.add(Checkbox::new(

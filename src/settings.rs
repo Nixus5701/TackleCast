@@ -50,6 +50,16 @@ pub struct Settings {
     /// Overrides every latency-costing setting; see `effective`.
     #[serde(default)]
     pub ultra_low_latency: bool,
+    /// Start in fullscreen (F11 still toggles).
+    #[serde(default)]
+    pub launch_fullscreen: bool,
+    /// Ask Windows for High GPU scheduling priority.
+    #[serde(default = "default_true")]
+    pub high_gpu_priority: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Standby for the monitors TackleCast is not on.
@@ -295,6 +305,8 @@ impl Default for Settings {
             hotkeys: Hotkeys::default(),
             monitor_sleep: MonitorSleepSettings::default(),
             ultra_low_latency: false,
+            launch_fullscreen: false,
+            high_gpu_priority: true,
         }
     }
 }
@@ -522,6 +534,8 @@ mod tests {
         assert_eq!(effective.image_adjustments.artifact_reduction, 200.0);
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(!old.ultra_low_latency);
+        assert!(!old.launch_fullscreen);
+        assert!(old.high_gpu_priority);
     }
 
     #[test]

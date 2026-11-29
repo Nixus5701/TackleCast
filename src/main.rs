@@ -11,6 +11,7 @@ mod gpu_decode;
 mod gpu_monitor;
 #[cfg(feature = "gpu-decode")]
 mod nvdec;
+mod gpu_priority;
 mod hotkeys;
 mod jpeg_quant;
 mod latency;
@@ -61,6 +62,9 @@ const HOUSEKEEPING_TICK: Duration = Duration::from_millis(100);
 /// A capture counts as live while frames have arrived this recently. Used to
 /// decide whether to hold the display awake.
 const CAPTURE_LIVE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often a lost or failed capture is retried.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 
 /// How long a hotkey's confirmation stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(1500);
@@ -187,6 +191,14 @@ struct App {
     last_cursor_moved: Instant,
     last_frame_at: Option<Instant>,
     toast: Option<(String, Instant)>,
+    /// When the current capture was started, for pacing reconnects.
+    capture_started_at: Instant,
+    /// The current capture is the test pattern because no device was found.
+    capture_device_missing: bool,
+    /// The current capture was restarted automatically after a failure.
+    auto_reconnecting: bool,
+    /// GPU priority was re-applied once capture (and CUDA) was running.
+    gpu_priority_confirmed: bool,
     monitor_sleeper: monitor_sleep::MonitorSleeper,
     monitor_sleep_timer: monitor_sleep::SleepTimer,
     monitor_sleep_status: String,
@@ -231,6 +243,10 @@ impl App {
             last_cursor_moved: Instant::now(),
             last_frame_at: None,
             toast: None,
+            capture_started_at: Instant::now(),
+            capture_device_missing: false,
+            auto_reconnecting: false,
+            gpu_priority_confirmed: false,
             monitor_sleeper: monitor_sleep::MonitorSleeper::new(
                 settings::settings_path().with_file_name("tacklecast_monitor_restore.json"),
             ),
@@ -331,6 +347,12 @@ impl ApplicationHandler<AppEvent> for App {
         self.renderer = Some(renderer);
         self.ui = Some(ui);
         self.window = Some(window);
+        if self.settings.high_gpu_priority {
+            gpu_priority::apply(gpu_priority::GpuPriority::High);
+        }
+        if self.settings.launch_fullscreen && !self.is_fullscreen {
+            self.toggle_fullscreen();
+        }
 
         self.start_capture();
         self.start_audio();
@@ -563,6 +585,9 @@ impl ApplicationHandler<AppEvent> for App {
         let mut status_changed = false;
         if let Some(capture) = &mut self.capture {
             if let Some(stats) = capture.latest_stats() {
+                if self.latest_stats.is_none() && self.auto_reconnecting {
+                    info!("capture reconnected");
+                }
                 self.latest_stats = Some(stats);
             }
 
@@ -579,13 +604,20 @@ impl ApplicationHandler<AppEvent> for App {
                     "updating settings to match negotiated capture: {}x{} @ {}fps",
                     negotiated.width, negotiated.height, negotiated.fps
                 );
-                self.settings.apply_negotiated(
-                    negotiated.width,
-                    negotiated.height,
-                    negotiated.fps,
-                );
-                if let Err(error) = self.settings.save() {
-                    error!("failed to save negotiated settings: {error}");
+                if self.auto_reconnecting {
+                    // A device coming back may briefly accept only a lower
+                    // mode; don't let an automatic retry rewrite the user's
+                    // chosen resolution and frame rate.
+                    info!("not saving a fallback mode negotiated during an automatic reconnect");
+                } else {
+                    self.settings.apply_negotiated(
+                        negotiated.width,
+                        negotiated.height,
+                        negotiated.fps,
+                    );
+                    if let Err(error) = self.settings.save() {
+                        error!("failed to save negotiated settings: {error}");
+                    }
                 }
             }
         }
@@ -626,6 +658,12 @@ impl ApplicationHandler<AppEvent> for App {
         self.update_sleep_suppression();
 
         self.update_monitor_sleep();
+        self.recover_capture();
+        if self.settings.high_gpu_priority && !self.gpu_priority_confirmed && self.capture_is_live() {
+            // nvJPEG's CUDA context exists now; make sure the class held.
+            gpu_priority::apply(gpu_priority::GpuPriority::High);
+            self.gpu_priority_confirmed = true;
+        }
 
         // Clear an expired hotkey confirmation even if no frames are arriving.
         if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOAST_DURATION) {
@@ -697,6 +735,14 @@ impl App {
             renderer.set_image_adjustments(effective.image_adjustments);
         }
 
+        if old_settings.high_gpu_priority != self.settings.high_gpu_priority {
+            gpu_priority::apply(if self.settings.high_gpu_priority {
+                gpu_priority::GpuPriority::High
+            } else {
+                gpu_priority::GpuPriority::Normal
+            });
+        }
+
         if scaling_changed {
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_scale_filter(effective.scaling_filter);
@@ -748,6 +794,35 @@ impl App {
         }
     }
 
+    /// Restarts a capture that ended (device unplugged, driver error, device
+    /// busy) and picks up a capture card connected after start-up.
+    fn recover_capture(&mut self) {
+        if self.test_mode || self.capture_started_at.elapsed() < RECONNECT_INTERVAL {
+            return;
+        }
+        if self.capture_device_missing {
+            let devices = devices::enumerate_video_devices();
+            if devices.is_empty() {
+                self.capture_started_at = Instant::now();
+                return;
+            }
+            info!("video device connected: {devices:?}");
+            self.video_devices = devices;
+        } else if !self.capture.as_ref().is_some_and(CaptureThread::is_finished) {
+            return;
+        } else {
+            info!("capture ended ({}); reconnecting", self.latest_error.as_deref().unwrap_or("no error reported"));
+        }
+        if let Some(capture) = &mut self.capture {
+            capture.stop();
+        }
+        self.start_capture();
+        self.auto_reconnecting = true;
+        // The audio device usually went away with the capture card.
+        self.audio.stop();
+        self.start_audio();
+    }
+
     fn run_hotkey(&mut self, action: hotkeys::HotkeyAction) {
         if self.settings.ultra_low_latency {
             self.toast = Some(("Locked by Ultra Low Latency".to_owned(), Instant::now()));
@@ -777,8 +852,15 @@ impl App {
     }
 
     fn overlay_info(&self) -> OverlayInfo {
-        let status_message = if let Some(error_message) = self.latest_error.as_ref() {
-            Some(error_message.clone())
+        let device = if self.settings.video_device.is_empty() {
+            self.video_devices.first().cloned().unwrap_or_default()
+        } else {
+            self.settings.video_device.clone()
+        };
+        let status_message = if self.auto_reconnecting && self.latest_stats.is_none() {
+            Some(format!("Reconnecting to {device}..."))
+        } else if let Some(error_message) = self.latest_error.as_ref() {
+            Some(format!("{error_message} (retrying every {} s)", RECONNECT_INTERVAL.as_secs()))
         } else if self.latest_stats.is_none() {
             Some("Connecting...".to_string())
         } else {
@@ -817,6 +899,9 @@ impl App {
     fn start_capture(&mut self) {
         self.latest_stats = None;
         self.latest_error = None;
+        self.capture_started_at = Instant::now();
+        self.capture_device_missing = false;
+        self.auto_reconnecting = false;
         let capture_config = get_capture_config(&self.settings.resolution, self.settings.get_fps());
         if self.test_mode {
             self.start_test_capture(
@@ -836,6 +921,7 @@ impl App {
 
         if video_device.is_empty() {
             warn!("no video device configured or discovered");
+            self.capture_device_missing = true;
             self.start_test_capture(
                 capture_config.width,
                 capture_config.height,

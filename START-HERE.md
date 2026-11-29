@@ -10,6 +10,8 @@ New: **Darken Other Monitors** (Display menu): black screen + dimmed backlight o
 
 New: **NVDEC hardware MJPEG decode** (auto-selected when fastest), a **gpu** stage in the latency overlay, and an **Ultra Low Latency** checkbox. See [docs/ULTRA-LOW-LATENCY.md](docs/ULTRA-LOW-LATENCY.md).
 
+New: **automatic capture reconnect**, **High GPU Priority** and **Launch in Fullscreen**. See [docs/RECONNECT-PRIORITY-FULLSCREEN.md](docs/RECONNECT-PRIORITY-FULLSCREEN.md).
+
 This edition includes the capture fallback fix, latest-frame selection after display acquisition, and a Mailbox/Immediate presentation menu. See [docs/LATENCY-UPDATE.md](docs/LATENCY-UPDATE.md).
 
 # TackleCast with an experimental RTX Super Resolution option
