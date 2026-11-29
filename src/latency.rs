@@ -2,7 +2,7 @@
 //! latency, for the FPS overlay.
 //!
 //! Only the part inside this PC is visible to software: from the moment a
-//! frame's data arrives from the capture card to the moment it is presented,
+//! frame's data arrives from the capture card until the GPU has finished it,
 //! plus an estimate of the wait for the next display refresh. Controller,
 //! console, HDMI and capture-card encoding delay come before the first
 //! timestamp and need a camera or photodiode to measure.
@@ -26,15 +26,55 @@ pub struct LatencySample {
     pub decode: f32,
     /// Decoded to picked up by the renderer (event loop, swapchain wait).
     pub queue: f32,
-    /// Picked up to presented (upload, artifact reduction, VSR, drawing).
+    /// Picked up to presented: the CPU recording and submitting the work.
     pub render: f32,
-    /// Estimated wait from present to the next display refresh.
+    /// Presented to the GPU finishing the frame's work (upload, artifact
+    /// reduction, VSR, drawing), when the frame is ready to be shown.
+    pub gpu: f32,
+    /// Estimated wait from the GPU finishing to the next display refresh.
     pub vblank: f32,
 }
 
 impl LatencySample {
     pub fn total(&self) -> f32 {
-        self.decode + self.queue + self.render + self.vblank
+        self.decode + self.queue + self.render + self.gpu + self.vblank
+    }
+}
+
+/// Completes each frame's sample on a helper thread once its GPU work is done,
+/// so waiting for the GPU never delays rendering.
+pub struct GpuCompletion {
+    pending: std::sync::mpsc::Sender<(wgpu::SubmissionIndex, Instant, LatencySample)>,
+    meter: std::sync::Arc<std::sync::Mutex<LatencyMeter>>,
+}
+
+impl GpuCompletion {
+    pub fn new(device: wgpu::Device) -> Self {
+        let meter = std::sync::Arc::new(std::sync::Mutex::new(LatencyMeter::new()));
+        let (pending, frames) = std::sync::mpsc::channel::<(wgpu::SubmissionIndex, Instant, LatencySample)>();
+        let thread_meter = meter.clone();
+        let _ = std::thread::Builder::new().name("latency-gpu".into()).spawn(move || {
+            // Ends when the renderer (and with it the sender) is dropped.
+            for (submission, presented, mut sample) in frames {
+                let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+                let done = Instant::now();
+                sample.gpu = millis(presented, done);
+                sample.vblank = time_to_next_vblank().unwrap_or(0.0);
+                if let Ok(mut meter) = thread_meter.lock() {
+                    meter.record(done, sample);
+                }
+            }
+        });
+        Self { pending, meter }
+    }
+
+    /// Queues a frame whose CPU stages are filled in.
+    pub fn submit(&self, submission: wgpu::SubmissionIndex, presented: Instant, sample: LatencySample) {
+        let _ = self.pending.send((submission, presented, sample));
+    }
+
+    pub fn report(&self) -> Option<LatencySample> {
+        self.meter.lock().ok().and_then(|meter| meter.report())
     }
 }
 
@@ -78,6 +118,7 @@ fn average(samples: impl Iterator<Item = LatencySample>) -> LatencySample {
         sum.decode += s.decode;
         sum.queue += s.queue;
         sum.render += s.render;
+        sum.gpu += s.gpu;
         sum.vblank += s.vblank;
         count += 1.0;
     }
@@ -86,6 +127,7 @@ fn average(samples: impl Iterator<Item = LatencySample>) -> LatencySample {
         decode: sum.decode / count,
         queue: sum.queue / count,
         render: sum.render / count,
+        gpu: sum.gpu / count,
         vblank: sum.vblank / count,
     }
 }
@@ -145,7 +187,7 @@ mod tests {
     fn meter_averages_recent_samples() {
         let mut meter = LatencyMeter::new();
         let start = Instant::now();
-        let sample = |render| LatencySample { decode: 2.0, queue: 1.0, render, vblank: 4.0 };
+        let sample = |render| LatencySample { decode: 2.0, queue: 1.0, render, gpu: 0.0, vblank: 4.0 };
         meter.record(start, sample(1.0));
         assert_eq!(meter.report().unwrap().total(), 8.0);
         meter.record(start + Duration::from_millis(300), sample(3.0));

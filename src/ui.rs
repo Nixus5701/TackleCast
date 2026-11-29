@@ -768,8 +768,8 @@ fn overlay_text(overlay: &OverlayInfo) -> Option<String> {
             let mut text = format!("{width}x{height}\n{}\n{fps:.1} FPS", overlay.filter);
             if let Some(l) = overlay.latency {
                 text.push_str(&format!(
-                    "\nLatency {:.1} ms\ndecode {:.1} · queue {:.1} · render {:.1} · vblank ~{:.1}",
-                    l.total(), l.decode, l.queue, l.render, l.vblank
+                    "\nLatency {:.1} ms\ndecode {:.1} · queue {:.1} · render {:.1} · gpu {:.1} · vblank ~{:.1}",
+                    l.total(), l.decode, l.queue, l.render, l.gpu, l.vblank
                 ));
             }
             text

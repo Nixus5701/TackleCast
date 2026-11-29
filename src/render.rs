@@ -59,7 +59,7 @@ pub struct Renderer {
     /// Whether the frame on screen is the artifact-reduced copy.
     cleanup_active: bool,
     cleanup_status: String,
-    latency: crate::latency::LatencyMeter,
+    latency: crate::latency::GpuCompletion,
     // Shared DX12 buffers for zero-copy GPU decode (None = not available)
     #[cfg(feature = "gpu-decode")]
     shared_gpu_buffers: Option<crate::dx12_interop::SharedGpuBuffers>,
@@ -248,6 +248,7 @@ impl Renderer {
 
         let egui_renderer = EguiRenderer::new(&device, surface_format, None, 1, false);
         let jpeg_cleanup = cleanup::JpegCleanup::new(&device);
+        let latency = crate::latency::GpuCompletion::new(device.clone());
 
         Ok(Self {
             presentation_modes: caps.present_modes.clone(),
@@ -282,7 +283,7 @@ impl Renderer {
             chroma_split: None,
             cleanup_active: false,
             cleanup_status: "Waiting for video".to_owned(),
-            latency: crate::latency::LatencyMeter::new(),
+            latency,
             #[cfg(feature = "gpu-decode")]
             shared_gpu_buffers: None,
         })
@@ -314,8 +315,10 @@ impl Renderer {
     }
 
     fn record_latency(&mut self, timing: crate::latency::FrameTiming, picked_at: std::time::Instant) {
-        use crate::latency::{millis, time_to_next_vblank, LatencySample};
-        let (Some(captured), Some(decoded)) = (timing.captured, timing.decoded) else {
+        use crate::latency::{millis, LatencySample};
+        let (Some(captured), Some(decoded), Some(submission)) =
+            (timing.captured, timing.decoded, self.last_submission.clone())
+        else {
             return;
         };
         let presented = std::time::Instant::now();
@@ -323,9 +326,10 @@ impl Renderer {
             decode: millis(captured, decoded),
             queue: millis(decoded, picked_at),
             render: millis(picked_at, presented),
-            vblank: time_to_next_vblank().unwrap_or(0.0),
+            ..Default::default()
         };
-        self.latency.record(presented, sample);
+        // The GPU and vblank stages are filled in once the GPU is done.
+        self.latency.submit(submission, presented, sample);
     }
 
     pub fn artifact_reduction_status(&self) -> &str {
