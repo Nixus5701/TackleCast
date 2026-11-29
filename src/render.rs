@@ -30,6 +30,8 @@ pub struct Renderer {
     request_super_resolution: bool,
     super_resolution_status: String,
     vsr_failed: bool,
+    /// Set when the direct NV12 input to Super Resolution failed at run time.
+    vsr_rgb_only: bool,
     frame_serial: u64,
     #[cfg(all(windows, feature = "rtx-vsr"))]
     vsr: Option<vsr::VsrRender>,
@@ -255,6 +257,7 @@ impl Renderer {
             request_super_resolution,
             super_resolution_status: if request_super_resolution { "Waiting for video" } else { "Off" }.to_owned(),
             vsr_failed: false,
+            vsr_rgb_only: false,
             frame_serial: 0,
             #[cfg(all(windows, feature = "rtx-vsr"))]
             vsr: None,
@@ -374,7 +377,7 @@ impl Renderer {
                 self.vsr = None;
                 match vsr::VsrRender::new(&self.device, &self.queue, frame,
                     &self.video_bind_group_layout, &self.video_samplers, &self.image_uniforms, self.config.format, dimensions,
-                    color_matrix) {
+                    color_matrix, !self.vsr_rgb_only) {
                     Ok(v) => { self.vsr = Some(v); }
                     Err(error) => {
                         tracing::warn!("RTX Super Resolution unavailable: {error}");
@@ -393,6 +396,15 @@ impl Renderer {
                 }
                 Ok(false) => {
                     self.super_resolution_status = "GPU busy — showing original frame".to_owned();
+                    false
+                }
+                Err(error) if self.vsr.as_ref().is_some_and(|v| v.is_direct()) => {
+                    // The direct NV12 input failed at run time: rebuild on the
+                    // original RGB path next frame instead of giving up.
+                    tracing::warn!("direct NV12 Super Resolution input failed ({error}); switching to the RGB path");
+                    self.vsr_rgb_only = true;
+                    self.vsr = None;
+                    self.super_resolution_status = "Retrying with RGB input".to_owned();
                     false
                 }
                 Err(error) => {

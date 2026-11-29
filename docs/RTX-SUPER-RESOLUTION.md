@@ -62,3 +62,17 @@ Local inspection covered settings wiring, feature gating, error paths and the qu
 - [Microsoft resource promotion and decay](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12)
 
 Implementation is under the repository's MIT license. The NVIDIA driver extension's identifier and parameter values describe an external API; no MPC Video Renderer implementation or proprietary NVIDIA runtime is bundled.
+
+
+## Direct NV12 input (newer builds)
+
+Earlier builds sent each frame to NVIDIA's video processor through an RGB detour. Every step below happened on every frame:
+
+1. Render the YUV planes as full-resolution RGB.
+2. Copy that RGB (4 bytes per pixel) into a buffer.
+3. Copy the buffer into a Direct3D 11 texture.
+4. Have the D3D11 video processor convert the RGB back to NV12, then run Super Resolution.
+
+TackleCast now packs the video planes straight into NV12. Two small passes write the luma plane and the 4:2:0 chroma plane in studio range. Chroma from 4:2:2 sources is averaged between rows, and the conversion is verified exact on a software GPU. Direct3D 12 copies both planes into an NV12 texture shared with the D3D11 video processor, so the RGB render, the 4-bytes-per-pixel copies and the RGB→NV12 conversion pass are all gone. The processor is told the stream's colour matrix (BT.709 or BT.601, from the Colour matrix setting).
+
+If the driver refuses the shared NV12 texture, the log says `direct NV12 input to Super Resolution unavailable (...); using the RGB path` and the original path is used. A failure of the direct path at run time switches to the RGB path rather than turning Super Resolution off. The log line `RTX Super Resolution input: direct NV12` (or `RGB`) shows which path is in use.

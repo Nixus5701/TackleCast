@@ -29,11 +29,30 @@ impl Dimensions {
 
     pub fn input_pitch(self) -> u32 { (self.input_width * 4 + 255) & !255 }
     pub fn output_pitch(self) -> u32 { (self.output_width * 4 + 255) & !255 }
+
+    /// Direct NV12 input: luma row pitch (D3D12 needs 256-byte row pitches).
+    pub fn nv12_luma_pitch(self) -> u32 { (self.input_width + 255) & !255 }
+    /// Chroma rows hold w/2 U/V pairs, i.e. w bytes.
+    pub fn nv12_chroma_pitch(self) -> u32 { (self.input_width + 255) & !255 }
+    /// Chroma plane offset (D3D12 needs 512-byte placement alignment).
+    pub fn nv12_chroma_offset(self) -> u32 { (self.nv12_luma_pitch() * self.input_height + 511) & !511 }
+    pub fn nv12_size(self) -> u64 {
+        u64::from(self.nv12_chroma_offset()) + u64::from(self.nv12_chroma_pitch()) * u64::from(self.input_height / 2)
+    }
+}
+
+/// How frames are handed to NVIDIA's video processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMode {
+    /// NV12 planes written straight into a shared NV12 texture.
+    DirectNv12 { bt601: bool },
+    /// RGB, converted to NV12 by the D3D11 video processor (original path).
+    Rgb,
 }
 
 #[cfg(all(windows, feature = "rtx-vsr"))]
 mod native {
-    use super::Dimensions;
+    use super::{Dimensions, InputMode};
     use std::ffi::{c_char, c_void, CStr};
     use std::ptr::NonNull;
     use wgpu::hal::api::Dx12;
@@ -45,6 +64,7 @@ mod native {
         fn tc_vsr_create(device: *mut c_void, queue: *mut c_void,
             input: *mut c_void, output: *mut c_void,
             iw: u32, ih: u32, ow: u32, oh: u32, ip: u32, op: u32,
+            direct_nv12: i32, bt601: i32, uv_offset: u32, uv_pitch: u32,
             error: *mut c_char, capacity: usize) -> *mut c_void;
         fn tc_vsr_process(bridge: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
         fn tc_vsr_destroy(bridge: *mut c_void) -> bool;
@@ -58,7 +78,11 @@ mod native {
 
     impl Bridge {
         pub fn new(device: &wgpu::Device, queue: &wgpu::Queue,
-                   d: Dimensions) -> Result<Self, String> {
+                   d: Dimensions, mode: InputMode) -> Result<Self, String> {
+            let (input_size, input_pitch, direct, bt601) = match mode {
+                InputMode::DirectNv12 { bt601 } => (d.nv12_size(), d.nv12_luma_pitch(), 1, i32::from(bt601)),
+                InputMode::Rgb => (u64::from(d.input_pitch()) * u64::from(d.input_height), d.input_pitch(), 0, 0),
+            };
             let mut error = [0 as c_char; 256];
             // SAFETY: all objects belong to this same DX12 device. The native
             // object AddRefs every COM pointer before these HAL guards expire.
@@ -66,19 +90,21 @@ mod native {
             let created = unsafe {
                 device.as_hal::<Dx12, _, _>(|hal| {
                     let hal = hal.ok_or_else(|| "Direct3D 12 unavailable".to_owned())?;
-                    let input = buffer(hal.raw_device(), u64::from(d.input_pitch()) * u64::from(d.input_height))?;
+                    let input = buffer(hal.raw_device(), input_size)?;
                     let output = buffer(hal.raw_device(), u64::from(d.output_pitch()) * u64::from(d.output_height))?;
                     let pointer = NonNull::new(tc_vsr_create(
                         hal.raw_device().as_raw(), hal.raw_queue().as_raw(),
                         input.as_raw(), output.as_raw(),
                         d.input_width, d.input_height, d.output_width, d.output_height,
-                        d.input_pitch(), d.output_pitch(), error.as_mut_ptr(), error.len()))
+                        input_pitch, d.output_pitch(), direct, bt601,
+                        d.nv12_chroma_offset(), d.nv12_chroma_pitch(),
+                        error.as_mut_ptr(), error.len()))
                         .ok_or_else(|| message(&error, "Video bridge unavailable"))?;
                     Ok::<_, String>((pointer, input, output))
                 })
             }?;
             let (pointer, input, output) = created;
-            let input_buffer = wrap(device, input, u64::from(d.input_pitch()) * u64::from(d.input_height));
+            let input_buffer = wrap(device, input, input_size);
             let output_buffer = wrap(device, output, u64::from(d.output_pitch()) * u64::from(d.output_height));
             // Initialize through wgpu before any native writes. This marks the
             // entire buffers initialized so a later read never clears VSR data.
@@ -170,6 +196,22 @@ mod tests {
         assert!(Dimensions { input_width: u32::MAX, ..hd() }.validate().is_err());
         assert!(Dimensions { output_height: 8193, ..hd() }.validate().is_err());
     }
+    #[test]
+    fn nv12_layout_meets_d3d12_copy_alignment() {
+        for (w, h) in [(1920, 1080), (1280, 720), (2560, 1440), (1922, 362)] {
+            let d = Dimensions { input_width: w, input_height: h, output_width: w, output_height: h };
+            assert_eq!(d.nv12_luma_pitch() % 256, 0);
+            assert!(d.nv12_luma_pitch() >= w);
+            assert_eq!(d.nv12_chroma_pitch() % 256, 0);
+            assert!(d.nv12_chroma_pitch() >= w, "w/2 U/V pairs are w bytes");
+            assert_eq!(d.nv12_chroma_offset() % 512, 0);
+            assert!(d.nv12_chroma_offset() >= d.nv12_luma_pitch() * h);
+            assert_eq!(d.nv12_size(), u64::from(d.nv12_chroma_offset() + d.nv12_chroma_pitch() * h / 2));
+        }
+        let hd = hd();
+        assert_eq!((hd.nv12_luma_pitch(), hd.nv12_chroma_offset()), (2048, 2048 * 1080));
+    }
+
     #[test]
     fn copy_rows_are_aligned_without_losing_pixels() {
         let d = Dimensions { input_width: 1922, output_width: 2562, ..hd() };

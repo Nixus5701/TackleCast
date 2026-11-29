@@ -48,12 +48,17 @@ struct Bridge {
     std::array<Slot, 3> slots;
     UINT64 serial = 0;
     bool poisoned = false;
+    // Direct mode: the D3D12 input buffer already holds NV12 (studio range),
+    // copied straight into a shared NV12 texture; no RGB round trip.
+    bool direct = false;
+    UINT uv_offset = 0, uv_pitch = 0;
 
     void shared_texture(UINT w, UINT h, ComPtr<ID3D11Texture2D>& texture,
-                        ComPtr<ID3D12Resource>& resource) {
+                        ComPtr<ID3D12Resource>& resource,
+                        DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM) {
         D3D11_TEXTURE2D_DESC td = {};
         td.Width = w; td.Height = h; td.MipLevels = td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Format = format; td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
@@ -75,7 +80,8 @@ struct Bridge {
     }
 
     void processor(Processor& p, ID3D11Texture2D* input, ID3D11Texture2D* output,
-                   UINT iw, UINT ih, UINT ow, UINT oh, bool enhance) {
+                   UINT iw, UINT ih, UINT ow, UINT oh, bool enhance,
+                   DXGI_COLOR_SPACE_TYPE nv12_space = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709) {
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd = {};
         cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         cd.InputWidth = iw; cd.InputHeight = ih;
@@ -109,7 +115,7 @@ struct Bridge {
         // Existing TackleCast shader provides full-range SDR RGB. Convert to
         // studio-range BT.709 NV12 explicitly, then back to full-range RGB.
         video_context->VideoProcessorSetStreamColorSpace1(p.processor.Get(), 0,
-            enhance ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            enhance ? nv12_space : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         video_context->VideoProcessorSetOutputColorSpace1(p.processor.Get(),
             enhance ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
         if (enhance) {
@@ -133,6 +139,26 @@ struct Bridge {
         list->ResourceBarrier(1, &b);
     }
 
+    void record_nv12_copy(ID3D12GraphicsCommandList* list, UINT w, UINT h, UINT y_pitch) {
+        // Planar NV12 in D3D12: subresource 0 is luma (R8), 1 is chroma (R8G8).
+        auto* texture = shared_input.Get();
+        barrier(list, texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (UINT plane = 0; plane < 2; ++plane) {
+            D3D12_TEXTURE_COPY_LOCATION tex = {};
+            tex.pResource = texture; tex.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            tex.SubresourceIndex = plane;
+            D3D12_TEXTURE_COPY_LOCATION buf = {};
+            buf.pResource = input_buffer.Get(); buf.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            buf.PlacedFootprint.Offset = plane ? uv_offset : 0;
+            buf.PlacedFootprint.Footprint = plane
+                ? D3D12_SUBRESOURCE_FOOTPRINT{DXGI_FORMAT_R8G8_UNORM, w / 2, h / 2, 1, uv_pitch}
+                : D3D12_SUBRESOURCE_FOOTPRINT{DXGI_FORMAT_R8_UNORM, w, h, 1, y_pitch};
+            list->CopyTextureRegion(&tex, 0, 0, 0, &buf, nullptr);
+        }
+        barrier(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        check(list->Close(), "Close NV12 copy commands");
+    }
+
     void record_copy(ID3D12GraphicsCommandList* list, bool into11, UINT w, UINT h, UINT pitch) {
         auto* texture = into11 ? shared_input.Get() : shared_output.Get();
         auto* buffer = into11 ? input_buffer.Get() : output_buffer.Get();
@@ -153,8 +179,10 @@ struct Bridge {
 
     Bridge(ID3D12Device* device, ID3D12CommandQueue* q,
            ID3D12Resource* in, ID3D12Resource* out,
-           UINT iw, UINT ih, UINT ow, UINT oh, UINT ip, UINT op) {
+           UINT iw, UINT ih, UINT ow, UINT oh, UINT ip, UINT op,
+           bool direct_nv12, bool bt601, UINT nv12_uv_offset, UINT nv12_uv_pitch) {
         d12 = device; queue = q; input_buffer = in; output_buffer = out;
+        direct = direct_nv12; uv_offset = nv12_uv_offset; uv_pitch = nv12_uv_pitch;
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create DXGI factory");
         ComPtr<IDXGIAdapter1> adapter;
@@ -175,15 +203,22 @@ struct Bridge {
         check(base_context.As(&context), "D3D11 shared-fence context unavailable");
         check(base.As(&video), "Query video device");
         check(base_context.As(&video_context), "Query video context");
-        shared_texture(iw, ih, rgb_input, shared_input);
         shared_texture(ow, oh, rgb_output, shared_output);
-        D3D11_TEXTURE2D_DESC td = {};
-        td.Width = iw; td.Height = ih; td.MipLevels = td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
-        check(d11->CreateTexture2D(&td, nullptr, &nv12), "Create NV12 intermediate");
-        processor(conversion, rgb_input.Get(), nv12.Get(), iw, ih, iw, ih, false);
-        processor(enhancement, nv12.Get(), rgb_output.Get(), iw, ih, ow, oh, true);
+        if (direct) {
+            // NV12 written by D3D12 and read by the video processor directly.
+            shared_texture(iw, ih, nv12, shared_input, DXGI_FORMAT_NV12);
+            processor(enhancement, nv12.Get(), rgb_output.Get(), iw, ih, ow, oh, true,
+                bt601 ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        } else {
+            shared_texture(iw, ih, rgb_input, shared_input);
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = iw; td.Height = ih; td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            check(d11->CreateTexture2D(&td, nullptr, &nv12), "Create NV12 intermediate");
+            processor(conversion, rgb_input.Get(), nv12.Get(), iw, ih, iw, ih, false);
+            processor(enhancement, nv12.Get(), rgb_output.Get(), iw, ih, ow, oh, true);
+        }
         shared_fence(to11, to11_view);
         shared_fence(to12, to12_view);
         check(d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)), "Create completion fence");
@@ -195,8 +230,9 @@ struct Bridge {
                       IID_PPV_ARGS(&slot.allocators[i])), "Create copy allocator");
                 check(d12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                     slot.allocators[i].Get(), nullptr, IID_PPV_ARGS(&slot.lists[i])), "Create copy list");
-                record_copy(slot.lists[i].Get(), i == 0, i == 0 ? iw : ow,
-                            i == 0 ? ih : oh, i == 0 ? ip : op);
+                if (i == 0 && direct) record_nv12_copy(slot.lists[i].Get(), iw, ih, ip);
+                else record_copy(slot.lists[i].Get(), i == 0, i == 0 ? iw : ow,
+                                 i == 0 ? ih : oh, i == 0 ? ip : op);
             }
         }
     }
@@ -218,7 +254,7 @@ struct Bridge {
             stream.Enable = TRUE; stream.pInputSurface = p.input.Get();
             return video_context->VideoProcessorBlt(p.processor.Get(), p.output.Get(), 0, 1, &stream);
         };
-        HRESULT converted = blit(conversion);
+        HRESULT converted = direct ? S_OK : blit(conversion);
         HRESULT enhanced = FAILED(converted) ? converted : blit(enhancement);
         // Establish completion even when a blit fails. Never enqueue a D3D12
         // wait for a D3D11 signal that was not successfully submitted.
@@ -262,18 +298,24 @@ void error_text(char* out, size_t capacity, const Failure& e) {
 
 extern "C" {
 // Pointers are borrowed at the boundary; Bridge retains its own COM references.
+// direct_nv12: the input buffer holds NV12 (luma at 0 with pitch ip, chroma
+// at uv_offset with pitch uv_pitch) instead of BGRA rows of pitch ip.
 void* tc_vsr_create(void* device, void* queue, void* input, void* output,
                     UINT iw, UINT ih, UINT ow, UINT oh, UINT ip, UINT op,
+                    int direct_nv12, int bt601, UINT uv_offset, UINT uv_pitch,
                     char* error, size_t capacity) noexcept {
     try {
+        const UINT bytes_per_pixel = direct_nv12 ? 1 : 4;
         if (!device || !queue || !input || !output || !iw || !ih || !ow || !oh ||
             iw > 2560 || ih < 360 || ih > 1440 || ow < iw || oh < ih ||
             ow > 8192 || oh > 8192 || (iw & 1) || (ih & 1) ||
-            ip < iw * 4 || op < ow * 4 || (ip & 255) || (op & 255))
+            ip < iw * bytes_per_pixel || op < ow * 4 || (ip & 255) || (op & 255) ||
+            (direct_nv12 && (uv_pitch < iw || (uv_pitch & 255) || (uv_offset & 511) ||
+                             uv_offset < ip * ih)))
             throw Failure{E_INVALIDARG, "Invalid video bridge dimensions"};
         return new Bridge(static_cast<ID3D12Device*>(device), static_cast<ID3D12CommandQueue*>(queue),
             static_cast<ID3D12Resource*>(input), static_cast<ID3D12Resource*>(output),
-            iw, ih, ow, oh, ip, op);
+            iw, ih, ow, oh, ip, op, direct_nv12 != 0, bt601 != 0, uv_offset, uv_pitch);
     } catch (const Failure& e) { error_text(error, capacity, e); }
       catch (...) { error_text(error, capacity, {E_FAIL, "Could not initialize video bridge"}); }
     return nullptr;
