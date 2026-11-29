@@ -199,6 +199,8 @@ struct App {
     auto_reconnecting: bool,
     /// GPU priority was re-applied once capture (and CUDA) was running.
     gpu_priority_confirmed: bool,
+    /// Exit has begun: capture was stopped on purpose, so don't reconnect.
+    exiting: bool,
     monitor_sleeper: monitor_sleep::MonitorSleeper,
     monitor_sleep_timer: monitor_sleep::SleepTimer,
     monitor_sleep_status: String,
@@ -247,6 +249,7 @@ impl App {
             capture_device_missing: false,
             auto_reconnecting: false,
             gpu_priority_confirmed: false,
+            exiting: false,
             monitor_sleeper: monitor_sleep::MonitorSleeper::new(
                 settings::settings_path().with_file_name("tacklecast_monitor_restore.json"),
             ),
@@ -451,6 +454,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(settings) = self.ui.as_mut().and_then(UiState::close_menu_and_apply) {
                     self.settings = settings;
                 }
+                self.exiting = true;
                 if let Some(capture) = &mut self.capture {
                     capture.stop();
                 }
@@ -530,6 +534,7 @@ impl ApplicationHandler<AppEvent> for App {
                         if let Some(settings) = apply_settings {
                             self.settings = settings;
                         }
+                        self.exiting = true;
                         if let Some(capture) = &mut self.capture {
                             capture.stop();
                         }
@@ -797,7 +802,7 @@ impl App {
     /// Restarts a capture that ended (device unplugged, driver error, device
     /// busy) and picks up a capture card connected after start-up.
     fn recover_capture(&mut self) {
-        if self.test_mode || self.capture_started_at.elapsed() < RECONNECT_INTERVAL {
+        if self.exiting || self.test_mode || self.capture_started_at.elapsed() < RECONNECT_INTERVAL {
             return;
         }
         if self.capture_device_missing {
