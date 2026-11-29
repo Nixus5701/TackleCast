@@ -186,6 +186,30 @@ struct CudaExternalMemoryHandleDesc {
     reserved: [u32; 16],
 }
 
+/// CUDA_MEMCPY2D (cuda.h), for device-to-device copies of pitched planes.
+#[repr(C)]
+#[derive(Default)]
+struct CudaMemcpy2D {
+    src_x_in_bytes: usize,
+    src_y: usize,
+    src_memory_type: u32,
+    src_host: usize,
+    src_device: CUdeviceptr,
+    src_array: usize,
+    src_pitch: usize,
+    dst_x_in_bytes: usize,
+    dst_y: usize,
+    dst_memory_type: u32,
+    dst_host: usize,
+    dst_device: CUdeviceptr,
+    dst_array: usize,
+    dst_pitch: usize,
+    width_in_bytes: usize,
+    height: usize,
+}
+
+const CU_MEMORYTYPE_DEVICE: u32 = 2;
+
 /// Descriptor for mapping a buffer region within imported external memory.
 #[repr(C)]
 struct CudaExternalMemoryBufferDesc {
@@ -247,6 +271,7 @@ struct CudaLib {
     cu_mem_alloc: unsafe extern "system" fn(*mut CUdeviceptr, usize) -> CUresult,
     cu_mem_free: unsafe extern "system" fn(CUdeviceptr) -> CUresult,
     cu_memcpy_dtoh: unsafe extern "system" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
+    cu_memcpy_2d_async: Option<unsafe extern "system" fn(*const CudaMemcpy2D, CUstream) -> CUresult>,
     // External memory APIs for DX12 ↔ CUDA zero-copy interop (optional — may not exist on older drivers)
     cu_import_external_memory:
         Option<unsafe extern "system" fn(*mut CUexternalMemory, *const CudaExternalMemoryHandleDesc) -> CUresult>,
@@ -271,6 +296,7 @@ impl CudaLib {
             let cu_mem_alloc = *lib.get(b"cuMemAlloc_v2\0").ok()?;
             let cu_mem_free = *lib.get(b"cuMemFree_v2\0").ok()?;
             let cu_memcpy_dtoh = *lib.get(b"cuMemcpyDtoH_v2\0").ok()?;
+            let cu_memcpy_2d_async = lib.get(b"cuMemcpy2DAsync_v2\0").ok().map(|sym| *sym);
 
             // Optional external memory APIs (require CUDA 10+ / recent drivers)
             let cu_import_external_memory = lib
@@ -307,6 +333,7 @@ impl CudaLib {
                 cu_mem_alloc,
                 cu_mem_free,
                 cu_memcpy_dtoh,
+                cu_memcpy_2d_async,
                 cu_import_external_memory,
                 cu_external_memory_get_mapped_buffer,
                 cu_destroy_external_memory,
@@ -506,61 +533,87 @@ enum Backend {
     /// nvjpegDecode on the default (CPU-assisted Huffman) backend.
     Default,
     GpuHybrid,
+    /// The GPU's fixed-function video decoder, through FFmpeg.
+    Nvdec,
 }
 
-/// Times both backends on the live stream, alternating frames so both see
-/// the same content, then keeps the faster by median decode time.
+/// Times every available backend on the live stream, round-robin so all see
+/// the same content, then keeps the fastest by median decode time.
 struct BackendSelector {
+    available: Vec<Backend>,
     chosen: Option<Backend>,
     frame: u32,
-    samples: [Vec<f32>; 2],
+    /// Per backend: frames seen (for warm-up) and kept timings.
+    samples: Vec<(Backend, u32, Vec<f32>)>,
 }
 
-/// Frames per backend before deciding (about 1.3 s at 60 fps, both together).
+/// Frames per backend before deciding.
 const TRIAL_FRAMES: usize = 40;
 /// First frames per backend ignored as warm-up (allocations, clocks).
 const WARMUP_FRAMES: u32 = 4;
 
 impl BackendSelector {
-    fn new(gpu_hybrid_available: bool) -> Self {
-        Self {
-            chosen: (!gpu_hybrid_available).then_some(Backend::Default),
-            frame: 0,
-            samples: [Vec::new(), Vec::new()],
-        }
+    /// `available` must start with `Backend::Default`, which never goes away.
+    fn new(available: Vec<Backend>) -> Self {
+        let chosen = (available.len() == 1).then_some(available[0]);
+        let samples = available.iter().map(|b| (*b, 0, Vec::new())).collect();
+        Self { available, chosen, frame: 0, samples }
     }
 
     fn next(&self) -> Backend {
-        self.chosen.unwrap_or(if self.frame % 2 == 0 { Backend::Default } else { Backend::GpuHybrid })
+        self.chosen.unwrap_or(self.available[self.frame as usize % self.available.len()])
     }
 
-    /// Stops trying the GPU backend (unsupported stream, or an error).
-    fn reject_gpu_hybrid(&mut self) {
-        self.chosen = Some(Backend::Default);
+    /// Stops trying a backend (unsupported stream, or an error).
+    fn reject(&mut self, backend: Backend) {
+        if backend == Backend::Default {
+            return;
+        }
+        self.available.retain(|b| *b != backend);
+        self.samples.retain(|(b, _, _)| *b != backend);
+        if self.chosen == Some(backend) || self.available.len() == 1 {
+            self.chosen = Some(Backend::Default);
+        }
     }
 
-    /// Records one decode; returns the decision and both medians once made.
-    fn record(&mut self, backend: Backend, millis: f32) -> Option<(Backend, f32, f32)> {
+    /// Records one decode; returns the decision and every median once made.
+    fn record(&mut self, backend: Backend, millis: f32) -> Option<(Backend, Vec<(Backend, f32)>)> {
         if self.chosen.is_some() {
             return None;
         }
-        if self.frame / 2 >= WARMUP_FRAMES {
-            self.samples[backend as usize].push(millis);
+        if let Some((_, seen, values)) = self.samples.iter_mut().find(|(b, _, _)| *b == backend) {
+            *seen += 1;
+            if *seen > WARMUP_FRAMES {
+                values.push(millis);
+            }
         }
         self.frame += 1;
-        if self.samples.iter().any(|s| s.len() < TRIAL_FRAMES) {
+        if self.samples.iter().any(|(_, _, v)| v.len() < TRIAL_FRAMES) {
             return None;
         }
-        let median = |values: &mut Vec<f32>| {
-            values.sort_by(f32::total_cmp);
-            values[values.len() / 2]
-        };
-        let default = median(&mut self.samples[0]);
-        let gpu = median(&mut self.samples[1]);
-        let choice = if gpu < default { Backend::GpuHybrid } else { Backend::Default };
+        let medians: Vec<(Backend, f32)> = self
+            .samples
+            .iter_mut()
+            .map(|(b, _, values)| {
+                values.sort_by(f32::total_cmp);
+                (*b, values[values.len() / 2])
+            })
+            .collect();
+        let choice = medians.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|m| m.0).unwrap_or(Backend::Default);
         self.chosen = Some(choice);
-        Some((choice, default, gpu))
+        Some((choice, medians))
     }
+}
+
+fn available_backends(gpu_hybrid: bool, nvdec: bool) -> Vec<Backend> {
+    let mut backends = vec![Backend::Default];
+    if gpu_hybrid {
+        backends.push(Backend::GpuHybrid);
+    }
+    if nvdec {
+        backends.push(Backend::Nvdec);
+    }
+    backends
 }
 
 impl NvjpegLib {
@@ -731,6 +784,8 @@ pub struct NvjpegDecoder {
     // Whether first frame has been validated
     validated: bool,
     gpu_hybrid: Option<GpuHybrid>,
+    /// Hardware decode; zero-copy mode only.
+    nvdec: Option<crate::nvdec::NvdecDecoder>,
     backend: BackendSelector,
 }
 
@@ -889,8 +944,9 @@ impl NvjpegDecoder {
                 alloc_width: w,
                 alloc_height: h,
                 validated: false,
-                backend: BackendSelector::new(gpu_hybrid.is_some()),
+                backend: BackendSelector::new(available_backends(gpu_hybrid.is_some(), false)),
                 gpu_hybrid,
+                nvdec: None,
             })
         }
     }
@@ -1075,6 +1131,17 @@ impl NvjpegDecoder {
             let alloc_height = import_handles.layout.height;
 
             let gpu_hybrid = GpuHybrid::new(&nvjpeg, nvjpeg_handle);
+            let nvdec = if cuda.cu_memcpy_2d_async.is_some() {
+                match crate::nvdec::NvdecDecoder::new(ctx, stream) {
+                    Ok(decoder) => Some(decoder),
+                    Err(error) => {
+                        info!("NVDEC hardware MJPEG decode unavailable: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             info!(
                 "nvJPEG GPU decoder initialized in zero-copy mode ({} buffer sets, Y={}B UV={}B)",
                 sets.len(),
@@ -1097,8 +1164,9 @@ impl NvjpegDecoder {
                 alloc_width,
                 alloc_height,
                 validated: false,
-                backend: BackendSelector::new(gpu_hybrid.is_some()),
+                backend: BackendSelector::new(available_backends(gpu_hybrid.is_some(), nvdec.is_some())),
                 gpu_hybrid,
+                nvdec,
             })
         }
     }
@@ -1192,18 +1260,30 @@ impl NvjpegDecoder {
         // selector is trying or has chosen.
         let started = std::time::Instant::now();
         let mut backend = self.backend.next();
+        let mut layout = crate::capture::GpuLayout::Planar422;
+        if backend == Backend::Nvdec {
+            match self.decode_nvdec(&jpeg_data, d_y_ptr, d_u_ptr, y_pitch) {
+                Ok(nvdec_layout) => layout = nvdec_layout,
+                Err(error) => {
+                    warn!("NVDEC hardware decode failed ({error}); using nvJPEG");
+                    self.backend.reject(Backend::Nvdec);
+                    self.nvdec = None;
+                    backend = self.backend.next();
+                }
+            }
+        }
         if backend == Backend::GpuHybrid {
             let hybrid = self.gpu_hybrid.as_ref().expect("selector only picks an available backend");
             match unsafe { hybrid.decode(&self.nvjpeg, self.handle, &jpeg_data, &mut output, self.stream) } {
                 Ok(true) => {}
                 Ok(false) => {
                     info!("nvJPEG GPU-Huffman backend does not support this stream; using the default backend");
-                    self.backend.reject_gpu_hybrid();
+                    self.backend.reject(Backend::GpuHybrid);
                     backend = Backend::Default;
                 }
                 Err(error) => {
                     warn!("nvJPEG GPU-Huffman backend failed ({error}); using the default backend");
-                    self.backend.reject_gpu_hybrid();
+                    self.backend.reject(Backend::GpuHybrid);
                     backend = Backend::Default;
                 }
             }
@@ -1231,10 +1311,13 @@ impl NvjpegDecoder {
             }
         }
         let millis = started.elapsed().as_secs_f32() * 1000.0;
-        if let Some((choice, default, gpu)) = self.backend.record(backend, millis) {
-            info!(
-                "nvJPEG backend selected: {choice:?} (median decode {default:.2} ms default, {gpu:.2} ms GPU-Huffman)"
-            );
+        if let Some((choice, medians)) = self.backend.record(backend, millis) {
+            let timings: Vec<String> = medians.iter().map(|(b, ms)| format!("{b:?} {ms:.2} ms")).collect();
+            info!("MJPEG decoder selected: {choice:?} (median decode: {})", timings.join(", "));
+            if choice != Backend::Nvdec {
+                // Free the hardware decoder's surfaces if it lost.
+                self.nvdec = None;
+            }
         }
 
         match &mut self.mode {
@@ -1248,6 +1331,7 @@ impl NvjpegDecoder {
                     height,
                     buffer_index,
                     lease,
+                    layout,
                     quant: JpegQuant::parse(&jpeg_data),
                     timing: Default::default(),
                 };
@@ -1313,6 +1397,52 @@ impl NvjpegDecoder {
                 Ok(())
             }
         }
+    }
+
+    /// Decodes with NVDEC and copies the result into the claimed shared set:
+    /// luma to the Y buffer, interleaved chroma to the U buffer (sized for
+    /// it). Returns the layout the renderer should read.
+    fn decode_nvdec(
+        &mut self,
+        jpeg: &[u8],
+        luma_dst: CUdeviceptr,
+        chroma_dst: CUdeviceptr,
+        dst_pitch: usize,
+    ) -> Result<crate::capture::GpuLayout, String> {
+        let copy = self.cuda.cu_memcpy_2d_async.ok_or("cuMemcpy2DAsync unavailable")?;
+        let stream = self.stream;
+        let (alloc_width, alloc_height) = (self.alloc_width, self.alloc_height);
+        let nvdec = self.nvdec.as_mut().ok_or("NVDEC decoder not initialised")?;
+        nvdec.decode(jpeg, |frame| {
+            if frame.width != alloc_width || frame.height != alloc_height {
+                return Err(format!("{}x{} frame does not match the shared allocation", frame.width, frame.height));
+            }
+            let plane = |src, src_pitch, dst, rows| CudaMemcpy2D {
+                src_memory_type: CU_MEMORYTYPE_DEVICE,
+                src_device: src,
+                src_pitch,
+                dst_memory_type: CU_MEMORYTYPE_DEVICE,
+                dst_device: dst,
+                dst_pitch,
+                width_in_bytes: frame.width as usize,
+                height: rows as usize,
+                ..Default::default()
+            };
+            for (name, description) in [
+                ("luma", plane(frame.luma, frame.luma_pitch, luma_dst, frame.height)),
+                ("chroma", plane(frame.chroma, frame.chroma_pitch, chroma_dst, frame.chroma_rows)),
+            ] {
+                let res = unsafe { copy(&description, stream) };
+                if res != CUDA_SUCCESS {
+                    return Err(format!("cuMemcpy2DAsync ({name}) failed (error {res})"));
+                }
+            }
+            Ok(if frame.chroma_rows == frame.height {
+                crate::capture::GpuLayout::Interleaved422
+            } else {
+                crate::capture::GpuLayout::Interleaved420
+            })
+        })
     }
 
     /// Query JPEG dimensions and subsampling from compressed data.
@@ -1457,6 +1587,8 @@ impl Drop for NvjpegDecoder {
             }
 
             // Destroy nvJPEG resources
+            // FFmpeg's decoder uses this CUDA context; release it first.
+            self.nvdec = None;
             if let Some(mut hybrid) = self.gpu_hybrid.take() {
                 hybrid.destroy(&self.nvjpeg);
             }
@@ -1476,33 +1608,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selector_alternates_then_keeps_the_faster_backend() {
-        let mut selector = BackendSelector::new(true);
+    fn selector_tries_every_backend_then_keeps_the_fastest() {
+        let mut selector = BackendSelector::new(vec![Backend::Default, Backend::GpuHybrid, Backend::Nvdec]);
         let mut decision = None;
         let mut frames = 0;
         while decision.is_none() {
             let backend = selector.next();
-            // GPU-Huffman is faster in this run, with a slow warm-up frame.
+            // NVDEC is fastest in this run; the first frames are slow warm-up.
             let millis = match (backend, frames) {
-                (_, 0 | 1) => 50.0,
+                (_, 0..=2) => 50.0,
                 (Backend::Default, _) => 4.5,
-                (Backend::GpuHybrid, _) => 2.0,
+                (Backend::GpuHybrid, _) => 4.4,
+                (Backend::Nvdec, _) => 1.2,
             };
             decision = selector.record(backend, millis);
             frames += 1;
         }
-        assert_eq!(decision, Some((Backend::GpuHybrid, 4.5, 2.0)));
-        assert_eq!(frames, 2 * (TRIAL_FRAMES + WARMUP_FRAMES as usize));
-        assert_eq!(selector.next(), Backend::GpuHybrid);
+        let (choice, medians) = decision.unwrap();
+        assert_eq!(choice, Backend::Nvdec);
+        assert_eq!(medians, vec![(Backend::Default, 4.5), (Backend::GpuHybrid, 4.4), (Backend::Nvdec, 1.2)]);
+        assert_eq!(frames, 3 * (TRIAL_FRAMES + WARMUP_FRAMES as usize));
+        assert_eq!(selector.next(), Backend::Nvdec);
     }
 
     #[test]
-    fn selector_uses_default_when_gpu_hybrid_is_unavailable_or_rejected() {
-        assert_eq!(BackendSelector::new(false).next(), Backend::Default);
-        let mut selector = BackendSelector::new(true);
+    fn rejected_backends_drop_out_and_default_remains() {
+        assert_eq!(BackendSelector::new(vec![Backend::Default]).next(), Backend::Default);
+        let mut selector = BackendSelector::new(vec![Backend::Default, Backend::GpuHybrid, Backend::Nvdec]);
         selector.record(Backend::Default, 3.0);
         assert_eq!(selector.next(), Backend::GpuHybrid);
-        selector.reject_gpu_hybrid();
+        selector.reject(Backend::Nvdec);
+        selector.record(Backend::GpuHybrid, 3.0);
+        assert_eq!(selector.next(), Backend::Default);
+        selector.reject(Backend::GpuHybrid);
         assert_eq!(selector.next(), Backend::Default);
         assert_eq!(selector.record(Backend::Default, 3.0), None);
     }

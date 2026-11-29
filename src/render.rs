@@ -53,6 +53,9 @@ pub struct Renderer {
     gate_gpu_queue: bool,
     last_submission: Option<wgpu::SubmissionIndex>,
     jpeg_cleanup: cleanup::JpegCleanup,
+    /// Splits NVDEC's interleaved chroma into planes; created on first use.
+    #[cfg(feature = "gpu-decode")]
+    chroma_split: Option<ChromaSplit>,
     /// Whether the frame on screen is the artifact-reduced copy.
     cleanup_active: bool,
     cleanup_status: String,
@@ -275,6 +278,8 @@ impl Renderer {
             gate_gpu_queue: presentation_mode.gates_gpu_queue(),
             last_submission: None,
             jpeg_cleanup,
+            #[cfg(feature = "gpu-decode")]
+            chroma_split: None,
             cleanup_active: false,
             cleanup_status: "Waiting for video".to_owned(),
             latency: crate::latency::LatencyMeter::new(),
@@ -446,8 +451,9 @@ impl Renderer {
                 height,
                 buffer_index,
                 lease,
+                layout,
                 ..
-            } => self.upload_gpu_frame(*width, *height, *buffer_index, lease.clone()),
+            } => self.upload_gpu_frame(*width, *height, *buffer_index, lease.clone(), *layout),
         }
         self.reduce_artifacts(frame.quant());
         self.write_color_matrix();
@@ -550,9 +556,10 @@ impl Renderer {
             PixelFormat::Nv16 => {
                 upload_plane(&self.queue, &video_frame.u_texture, width / 2, height, 2, u_data);
             }
-            PixelFormat::Yuvj422p => {
-                upload_plane(&self.queue, &video_frame.u_texture, width / 2, height, 1, u_data);
-                upload_plane(&self.queue, &video_frame.v_texture, width / 2, height, 1, v_data);
+            PixelFormat::Yuvj422p | PixelFormat::Yuvj420p => {
+                let rows = if format == PixelFormat::Yuvj420p { height / 2 } else { height };
+                upload_plane(&self.queue, &video_frame.u_texture, width / 2, rows, 1, u_data);
+                upload_plane(&self.queue, &video_frame.v_texture, width / 2, rows, 1, v_data);
             }
         }
     }
@@ -573,7 +580,12 @@ impl Renderer {
     }
 
     #[cfg(feature = "gpu-decode")]
-    fn upload_gpu_frame(&mut self, width: u32, height: u32, buffer_index: usize, lease: Arc<()>) {
+    fn upload_gpu_frame(&mut self, width: u32, height: u32, buffer_index: usize, lease: Arc<()>,
+                        layout: crate::capture::GpuLayout) {
+        if layout != crate::capture::GpuLayout::Planar422 {
+            let rows = if layout.pixel_format() == PixelFormat::Yuvj420p { height / 2 } else { height };
+            self.ensure_chroma_split(width / 2, rows);
+        }
         let Some(shared) = &self.shared_gpu_buffers else {
             tracing::warn!("GPU frame received but no shared buffers initialized");
             return;
@@ -584,7 +596,7 @@ impl Renderer {
             return;
         }
 
-        let format = PixelFormat::Yuvj422p; // nvJPEG always outputs YUV 4:2:2
+        let format = layout.pixel_format();
 
         // Rebuild textures if dimensions changed
         let needs_rebuild = self
@@ -650,56 +662,91 @@ impl Renderer {
             },
         );
 
-        // GPU-side copy: shared buffer → U texture (half-width, full-height for 4:2:2)
         let chroma_width = width / 2;
-        let uv_bytes_per_row = align_up(chroma_width, alignment);
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf_set.u_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(uv_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &video_frame.u_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: chroma_width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        // GPU-side copy: shared buffer → V texture
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf_set.v_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(uv_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &video_frame.v_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: chroma_width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        if layout == crate::capture::GpuLayout::Planar422 {
+            // GPU-side copies: shared U and V buffers → U and V textures.
+            let uv_bytes_per_row = align_up(chroma_width, alignment);
+            for (buffer, texture) in [(&buf_set.u_buffer, &video_frame.u_texture), (&buf_set.v_buffer, &video_frame.v_texture)] {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(uv_bytes_per_row),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: chroma_width, height, depth_or_array_layers: 1 },
+                );
+            }
+        } else if let Some(split) = &self.chroma_split {
+            // NVDEC: the interleaved UV plane (in the U buffer, at the luma
+            // pitch) goes to an RG texture, then a draw splits it into the
+            // U and V planes, so everything downstream is unchanged.
+            let rows = video_frame.u_texture.height();
+            if let Some(staging) = &split.staging {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf_set.u_buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(y_bytes_per_row),
+                            rows_per_image: Some(rows),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &staging.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: chroma_width, height: rows, depth_or_array_layers: 1 },
+                );
+                let u_view = video_frame.u_texture.create_view(&Default::default());
+                let v_view = video_frame.v_texture.create_view(&Default::default());
+                let target = |view| Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tacklecast-chroma-split"),
+                    color_attachments: &[target(&u_view), target(&v_view)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&split.pipeline);
+                pass.set_bind_group(0, &staging.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
 
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.on_submitted_work_done(move || drop(lease));
+    }
+
+    #[cfg(feature = "gpu-decode")]
+    fn ensure_chroma_split(&mut self, width: u32, height: u32) {
+        let device = &self.device;
+        let split = self.chroma_split.get_or_insert_with(|| ChromaSplit::new(device));
+        if split.staging.as_ref().is_some_and(|s| s.texture.width() == width && s.texture.height() == height) {
+            return;
+        }
+        let texture = create_plane_texture(device, width, height, wgpu::TextureFormat::Rg8Unorm, "nvdec-uv");
+        let view = texture.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tacklecast-chroma-split"),
+            layout: &split.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+        });
+        split.staging = Some(SplitStaging { texture, bind_group });
     }
 
     pub fn render(&mut self, ui: Option<PreparedUi>, capture: Option<&mut CaptureThread>) -> Result<bool, RenderError> {
@@ -884,6 +931,98 @@ impl Renderer {
     }
 }
 
+/// Draw that splits an interleaved UV texture into separate U and V planes.
+#[cfg(feature = "gpu-decode")]
+struct ChromaSplit {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    staging: Option<SplitStaging>,
+}
+
+#[cfg(feature = "gpu-decode")]
+struct SplitStaging {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+#[cfg(feature = "gpu-decode")]
+const CHROMA_SPLIT_SHADER: &str = r#"
+@group(0) @binding(0) var uv: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    // One triangle covering the target.
+    let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+struct Planes {
+    @location(0) u: vec4<f32>,
+    @location(1) v: vec4<f32>,
+};
+
+@fragment
+fn fs_main(@builtin(position) position: vec4<f32>) -> Planes {
+    let texel = textureLoad(uv, vec2<i32>(position.xy), 0);
+    return Planes(vec4<f32>(texel.r), vec4<f32>(texel.g));
+}
+"#;
+
+#[cfg(feature = "gpu-decode")]
+impl ChromaSplit {
+    fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tacklecast-chroma-split"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            }],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tacklecast-chroma-split"),
+            source: wgpu::ShaderSource::Wgsl(CHROMA_SPLIT_SHADER.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tacklecast-chroma-split"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let target = Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::R8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tacklecast-chroma-split"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[target.clone(), target],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        Self { pipeline, layout, staging: None }
+    }
+}
+
 #[derive(Debug)]
 pub enum RenderError {
     AdapterUnavailable,
@@ -928,7 +1067,7 @@ impl VideoUniforms {
             // Limited range, interleaved chroma; the shader reads chroma
             // size from the texture, so 4:2:0 and 4:2:2 share this mode.
             PixelFormat::Nv12 | PixelFormat::Nv16 => 0,
-            PixelFormat::Yuvj422p => 1,
+            PixelFormat::Yuvj422p | PixelFormat::Yuvj420p => 1,
         }
     }
 }
@@ -975,15 +1114,19 @@ impl VideoFrameResources {
                                               wgpu::TextureFormat::Rg8Unorm, "uv");
                 (uv.clone(), uv)
             }
-            PixelFormat::Yuvj422p => (
-                create_plane_texture(device, width / 2, height, wgpu::TextureFormat::R8Unorm, "u"),
-                create_plane_texture(device, width / 2, height, wgpu::TextureFormat::R8Unorm, "v"),
-            ),
+            PixelFormat::Yuvj422p | PixelFormat::Yuvj420p => {
+                let rows = if format == PixelFormat::Yuvj420p { height / 2 } else { height };
+                (
+                    create_plane_texture(device, width / 2, rows, wgpu::TextureFormat::R8Unorm, "u"),
+                    create_plane_texture(device, width / 2, rows, wgpu::TextureFormat::R8Unorm, "v"),
+                )
+            }
         };
 
         let bind_group = video_bind_group(device, layout, samplers, uniforms, image_uniforms,
                                            &y_texture, &u_texture, &v_texture);
-        let cleanup = (format == PixelFormat::Yuvj422p)
+        // Only the full-range planar formats come from MJPEG.
+        let cleanup = matches!(format, PixelFormat::Yuvj422p | PixelFormat::Yuvj420p)
             .then(|| jpeg_cleanup.create_targets(device, [&y_texture, &u_texture, &v_texture]));
         let clean_bind_group = cleanup.as_ref().map(|targets| {
             let [y, u, v] = targets.outputs();
@@ -1081,7 +1224,10 @@ fn create_plane_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        // RENDER_ATTACHMENT: the chroma split pass writes U and V planes.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })
 }

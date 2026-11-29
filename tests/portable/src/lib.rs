@@ -23,7 +23,8 @@ mod shader_tests {
                     naga::valid::Capabilities::all()).validate(&module).unwrap();
             }
         }
-        assert_eq!(checked, 2);
+        // Video shader, VSR display shader, NVDEC chroma split.
+        assert_eq!(checked, 3);
     }
 }
 #[path = "../../../src/presentation.rs"] mod presentation;

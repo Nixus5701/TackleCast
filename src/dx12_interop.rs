@@ -123,7 +123,9 @@ fn plane_sizes(width: u32, height: u32) -> SharedBufferLayout {
     let y_pitch = (width + align - 1) & !(align - 1);
     let uv_pitch = ((width / 2) + align - 1) & !(align - 1);
     let y_size = (y_pitch as u64) * (height as u64);
-    let uv_size = (uv_pitch as u64) * (height as u64);
+    // Room for either planar U/V (nvJPEG, `uv_pitch` rows) or one interleaved
+    // UV plane (NVDEC, `y_pitch` rows) in the U buffer.
+    let uv_size = (y_pitch as u64) * (height as u64);
     SharedBufferLayout { width, height, y_pitch, uv_pitch, y_size, uv_size }
 }
 

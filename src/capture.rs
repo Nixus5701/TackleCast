@@ -55,6 +55,30 @@ pub enum PixelFormat {
     /// half width, full height). Uncompressed YUY2/UYVY capture lands here.
     Nv16,
     Yuvj422p,
+    /// Full-range planar 4:2:0 (hardware-decoded 4:2:0 MJPEG).
+    Yuvj420p,
+}
+
+/// How a zero-copy GPU frame's chroma is stored in the shared buffers.
+#[cfg(feature = "gpu-decode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuLayout {
+    /// nvJPEG: separate U and V planes, 4:2:2.
+    Planar422,
+    /// NVDEC: one interleaved UV plane in the U buffer, 4:2:2 (NV16).
+    Interleaved422,
+    /// NVDEC: interleaved UV, 4:2:0 (NV12).
+    Interleaved420,
+}
+
+#[cfg(feature = "gpu-decode")]
+impl GpuLayout {
+    pub fn pixel_format(self) -> PixelFormat {
+        match self {
+            Self::Planar422 | Self::Interleaved422 => PixelFormat::Yuvj422p,
+            Self::Interleaved420 => PixelFormat::Yuvj420p,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +105,7 @@ pub enum CaptureFrame {
         buffer_index: usize,
         // Retained through GPU copy completion before CUDA may reuse this set.
         lease: Arc<()>,
+        layout: GpuLayout,
         quant: Option<JpegQuant>,
         timing: FrameTiming,
     },
@@ -203,7 +228,7 @@ impl CaptureFrame {
         match self {
             Self::Cpu { format, .. } => Some(*format),
             #[cfg(feature = "gpu-decode")]
-            Self::Gpu { .. } => Some(PixelFormat::Yuvj422p), // nvJPEG always outputs YUV 4:2:2
+            Self::Gpu { layout, .. } => Some(layout.pixel_format()),
         }
     }
 }
@@ -1018,6 +1043,7 @@ fn extract_supported_frame_with_format(
         PixelFormat::Nv12 => ((height / 2) as usize, chroma_width * 2, 0),
         PixelFormat::Nv16 => (height_px, chroma_width * 2, 0),
         PixelFormat::Yuvj422p => (height_px, chroma_width, height_px),
+        PixelFormat::Yuvj420p => ((height / 2) as usize, chroma_width, (height / 2) as usize),
     };
     let (y_data, u_data, v_data) = out.reshape_cpu(
         width,
@@ -1216,7 +1242,8 @@ fn generate_test_frame(width: u32, height: u32, frame_index: u64, format: PixelF
                 timing: FrameTiming::default(),
             }
         }
-        PixelFormat::Yuvj422p => {
+        PixelFormat::Yuvj422p | PixelFormat::Yuvj420p => {
+            let chroma_height_422 = if format == PixelFormat::Yuvj420p { chroma_height_420 } else { chroma_height_422 };
             let mut u_data = vec![0_u8; chroma_width * chroma_height_422];
             let mut v_data = vec![0_u8; chroma_width * chroma_height_422];
 

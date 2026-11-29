@@ -9,6 +9,8 @@ mod dx12_interop;
 mod gpu_decode;
 #[cfg(feature = "gpu-decode")]
 mod gpu_monitor;
+#[cfg(feature = "gpu-decode")]
+mod nvdec;
 mod hotkeys;
 mod jpeg_quant;
 mod latency;
