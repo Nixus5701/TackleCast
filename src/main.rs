@@ -14,6 +14,7 @@ mod jpeg_quant;
 mod latency;
 mod logger;
 mod mmcss;
+mod monitor_sleep;
 mod render;
 mod presentation;
 #[cfg(feature = "gpu-decode")]
@@ -184,6 +185,9 @@ struct App {
     last_cursor_moved: Instant,
     last_frame_at: Option<Instant>,
     toast: Option<(String, Instant)>,
+    monitor_sleeper: monitor_sleep::MonitorSleeper,
+    monitor_sleep_timer: monitor_sleep::SleepTimer,
+    monitor_sleep_status: String,
     #[cfg(feature = "gpu-decode")]
     gpu_monitor: Option<gpu_monitor::GpuMonitor>,
 }
@@ -223,6 +227,9 @@ impl App {
             last_cursor_moved: Instant::now(),
             last_frame_at: None,
             toast: None,
+            monitor_sleeper: monitor_sleep::MonitorSleeper::new(),
+            monitor_sleep_timer: monitor_sleep::SleepTimer::default(),
+            monitor_sleep_status: String::new(),
             #[cfg(feature = "gpu-decode")]
             gpu_monitor: gpu_monitor::GpuMonitor::try_new(),
         }
@@ -418,6 +425,7 @@ impl ApplicationHandler<AppEvent> for App {
                     capture.stop();
                 }
                 self.audio.stop();
+                self.monitor_sleeper.shutdown();
                 if let Err(error) = self.settings.save() {
                     error!("failed to save settings on exit: {error}");
                 }
@@ -452,6 +460,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let (Some(renderer), Some(ui)) = (&mut self.renderer, &mut self.ui) {
                     let super_resolution_status = renderer.super_resolution_status().to_owned();
                     let artifact_reduction_status = renderer.artifact_reduction_status().to_owned();
+                    let monitor_sleep_status = self.monitor_sleep_status.clone();
                     let prepared_ui = ui.prepare(
                         window,
                         UiFrame {
@@ -463,6 +472,7 @@ impl ApplicationHandler<AppEvent> for App {
                             is_fullscreen: self.is_fullscreen,
                             super_resolution_status: &super_resolution_status,
                             artifact_reduction_status: &artifact_reduction_status,
+                            monitor_sleep_status: &monitor_sleep_status,
                         },
                     );
                     let toggle_fullscreen = prepared_ui.output.toggle_fullscreen;
@@ -494,6 +504,7 @@ impl ApplicationHandler<AppEvent> for App {
                             capture.stop();
                         }
                         self.audio.stop();
+                        self.monitor_sleeper.shutdown();
                         if let Err(error) = self.settings.save() {
                             error!("failed to save settings on exit: {error}");
                         }
@@ -606,6 +617,8 @@ impl ApplicationHandler<AppEvent> for App {
         // Let the display sleep again once frames have stopped arriving.
         self.update_sleep_suppression();
 
+        self.update_monitor_sleep();
+
         // Clear an expired hotkey confirmation even if no frames are arriving.
         if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOAST_DURATION) {
             self.toast = None;
@@ -676,6 +689,43 @@ impl App {
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_scale_filter(self.settings.scaling_filter);
             }
+        }
+    }
+
+    /// Sleeps or wakes the other monitors per the settings and window state.
+    /// Called on every housekeeping tick.
+    fn update_monitor_sleep(&mut self) {
+        let config = self.settings.monitor_sleep;
+        let wanted = config.enabled && !self.is_minimized && (self.is_fullscreen || !config.fullscreen_only);
+        let own_monitor = self.window.as_ref().and_then(|window| window.current_monitor()).map(|m| monitor_id(&m));
+        match self.monitor_sleep_timer.update(
+            Instant::now(),
+            wanted,
+            own_monitor.as_ref().map(|m| m.handle),
+            config.delay(),
+        ) {
+            monitor_sleep::SleepAction::None => {}
+            monitor_sleep::SleepAction::WakeAll => self.monitor_sleeper.wake_all(),
+            monitor_sleep::SleepAction::SleepOthers(own) => {
+                let others: Vec<_> = self
+                    .window
+                    .iter()
+                    .flat_map(|window| window.available_monitors())
+                    .map(|m| monitor_id(&m))
+                    .filter(|m| m.handle != own)
+                    .collect();
+                if others.is_empty() {
+                    self.monitor_sleep_status = "No other monitors connected".to_owned();
+                } else {
+                    info!("sleeping {} other monitor(s)", others.len());
+                    self.monitor_sleeper.sleep(others);
+                }
+            }
+        }
+        if !config.enabled {
+            self.monitor_sleep_status.clear();
+        } else if let Some(status) = self.monitor_sleeper.latest_status() {
+            self.monitor_sleep_status = status;
         }
     }
 
@@ -847,4 +897,13 @@ impl App {
 
 fn on_off(enabled: bool) -> &'static str {
     if enabled { "On" } else { "Off" }
+}
+
+#[cfg(windows)]
+fn monitor_id(monitor: &winit::monitor::MonitorHandle) -> monitor_sleep::MonitorId {
+    use winit::platform::windows::MonitorHandleExtWindows;
+    monitor_sleep::MonitorId {
+        handle: monitor.hmonitor() as isize,
+        name: monitor.native_id(),
+    }
 }

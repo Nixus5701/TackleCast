@@ -45,6 +45,33 @@ pub struct Settings {
     pub detailed_overlay: bool,
     #[serde(default)]
     pub hotkeys: Hotkeys,
+    #[serde(default)]
+    pub monitor_sleep: MonitorSleepSettings,
+}
+
+/// Standby for the monitors TackleCast is not on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorSleepSettings {
+    pub enabled: bool,
+    /// Seconds before the other monitors go to sleep.
+    pub delay_secs: u32,
+    /// Only while TackleCast is fullscreen.
+    pub fullscreen_only: bool,
+}
+
+impl MonitorSleepSettings {
+    pub const DELAYS: [u32; 3] = [5, 10, 15];
+
+    pub fn delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.delay_secs.clamp(1, 600)))
+    }
+}
+
+impl Default for MonitorSleepSettings {
+    fn default() -> Self {
+        Self { enabled: false, delay_secs: 10, fullscreen_only: true }
+    }
 }
 
 /// Key bindings, stored as winit `KeyCode` names; an empty string is unbound.
@@ -240,6 +267,7 @@ impl Default for Settings {
             show_overlay: default_show_overlay(),
             detailed_overlay: false,
             hotkeys: Hotkeys::default(),
+            monitor_sleep: MonitorSleepSettings::default(),
         }
     }
 }
@@ -414,6 +442,15 @@ mod tests {
         assert_eq!(old.image_adjustments.color_matrix, ColorMatrix::Auto);
         let saved: Settings = serde_json::from_str(r#"{"image_adjustments":{"color_matrix":"bt601"}}"#).unwrap();
         assert_eq!(saved.image_adjustments.color_matrix, ColorMatrix::Bt601);
+    }
+
+    #[test]
+    fn monitor_sleep_defaults_off_and_fullscreen_only() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.monitor_sleep, MonitorSleepSettings { enabled: false, delay_secs: 10, fullscreen_only: true });
+        let saved: Settings = serde_json::from_str(r#"{"monitor_sleep":{"enabled":true,"delay_secs":5}}"#).unwrap();
+        assert!(saved.monitor_sleep.enabled && saved.monitor_sleep.fullscreen_only);
+        assert_eq!(saved.monitor_sleep.delay().as_secs(), 5);
     }
 
     #[test]

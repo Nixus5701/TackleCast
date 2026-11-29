@@ -57,6 +57,7 @@ pub struct UiFrame<'a> {
     pub is_fullscreen: bool,
     pub super_resolution_status: &'a str,
     pub artifact_reduction_status: &'a str,
+    pub monitor_sleep_status: &'a str,
 }
 
 pub struct PreparedUi {
@@ -158,6 +159,7 @@ impl UiState {
                     frame.is_fullscreen,
                     frame.super_resolution_status,
                     frame.artifact_reduction_status,
+                    frame.monitor_sleep_status,
                     &mut self.capturing_hotkey,
                     &mut ui_output,
                 );
@@ -292,6 +294,7 @@ fn draw_menu(
     is_fullscreen: bool,
     super_resolution_status: &str,
     artifact_reduction_status: &str,
+    monitor_sleep_status: &str,
     capturing_hotkey: &mut Option<HotkeyAction>,
     output: &mut UiOutput,
 ) {
@@ -491,6 +494,28 @@ fn draw_menu(
                                 RichText::new("Detailed Overlay (Filter, Latency Breakdown)")
                                     .color(COLOR_TEXT_PRIMARY),
                             ));
+                        }
+
+                        let sleep = &mut draft.monitor_sleep;
+                        ui.add(Checkbox::new(
+                            &mut sleep.enabled,
+                            RichText::new("Sleep Other Monitors").color(COLOR_TEXT_PRIMARY),
+                        ))
+                        .on_hover_text("Puts every monitor TackleCast is not on into standby (sleep, not power-off) over DDC/CI, so Windows keeps your desktop layout and primary monitor. They wake when you leave fullscreen, turn this off, or exit.");
+                        if sleep.enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("After").color(COLOR_TEXT_SECONDARY));
+                                for delay in crate::settings::MonitorSleepSettings::DELAYS {
+                                    ui.selectable_value(&mut sleep.delay_secs, delay, format!("{delay} s"));
+                                }
+                            });
+                            ui.add(Checkbox::new(
+                                &mut sleep.fullscreen_only,
+                                RichText::new("Only While Fullscreen").color(COLOR_TEXT_PRIMARY),
+                            ));
+                            if !monitor_sleep_status.is_empty() {
+                                ui.label(RichText::new(monitor_sleep_status).small().color(COLOR_TEXT_SECONDARY));
+                            }
                         }
 
                         separator(ui);
