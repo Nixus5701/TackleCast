@@ -6,7 +6,7 @@ New: **live latency** in the FPS overlay, with a per-stage breakdown in the deta
 
 New: **hotkeys** (F6 Super Resolution, F7 artifact reduction, rebindable) and a **colour matrix** setting (BT.709 for HD by default). See [docs/HOTKEYS-AND-COLOUR.md](docs/HOTKEYS-AND-COLOUR.md).
 
-New: **Sleep Other Monitors** (Display menu): standby for every monitor TackleCast is not on, after 5/10/15 s, optionally only while fullscreen. See [docs/MONITOR-SLEEP.md](docs/MONITOR-SLEEP.md).
+New: **Darken Other Monitors** (Display menu): black screen + dimmed backlight on every monitor TackleCast is not on, after 5/10/15 s, optionally only while fullscreen. See [docs/MONITOR-SLEEP.md](docs/MONITOR-SLEEP.md).
 
 This edition includes the capture fallback fix, latest-frame selection after display acquisition, and a Mailbox/Immediate presentation menu. See [docs/LATENCY-UPDATE.md](docs/LATENCY-UPDATE.md).
 

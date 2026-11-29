@@ -188,6 +188,8 @@ struct App {
     monitor_sleeper: monitor_sleep::MonitorSleeper,
     monitor_sleep_timer: monitor_sleep::SleepTimer,
     monitor_sleep_status: String,
+    /// The method the currently darkened monitors were darkened with.
+    monitor_sleep_method: settings::SleepMethod,
     #[cfg(feature = "gpu-decode")]
     gpu_monitor: Option<gpu_monitor::GpuMonitor>,
 }
@@ -227,9 +229,12 @@ impl App {
             last_cursor_moved: Instant::now(),
             last_frame_at: None,
             toast: None,
-            monitor_sleeper: monitor_sleep::MonitorSleeper::new(),
+            monitor_sleeper: monitor_sleep::MonitorSleeper::new(
+                settings::settings_path().with_file_name("tacklecast_monitor_restore.json"),
+            ),
             monitor_sleep_timer: monitor_sleep::SleepTimer::default(),
             monitor_sleep_status: String::new(),
+            monitor_sleep_method: settings::SleepMethod::default(),
             #[cfg(feature = "gpu-decode")]
             gpu_monitor: gpu_monitor::GpuMonitor::try_new(),
         }
@@ -696,6 +701,13 @@ impl App {
     /// Called on every housekeeping tick.
     fn update_monitor_sleep(&mut self) {
         let config = self.settings.monitor_sleep;
+        // Switching method while monitors are darkened: restore, then re-arm.
+        if config.method != self.monitor_sleep_method {
+            self.monitor_sleep_method = config.method;
+            if self.monitor_sleep_timer.reset() {
+                self.monitor_sleeper.wake_all();
+            }
+        }
         let wanted = config.enabled && !self.is_minimized && (self.is_fullscreen || !config.fullscreen_only);
         let own_monitor = self.window.as_ref().and_then(|window| window.current_monitor()).map(|m| monitor_id(&m));
         match self.monitor_sleep_timer.update(
@@ -717,8 +729,8 @@ impl App {
                 if others.is_empty() {
                     self.monitor_sleep_status = "No other monitors connected".to_owned();
                 } else {
-                    info!("sleeping {} other monitor(s)", others.len());
-                    self.monitor_sleeper.sleep(others);
+                    info!("darkening {} other monitor(s) ({:?})", others.len(), config.method);
+                    self.monitor_sleeper.sleep(others, config.method);
                 }
             }
         }
@@ -902,8 +914,14 @@ fn on_off(enabled: bool) -> &'static str {
 #[cfg(windows)]
 fn monitor_id(monitor: &winit::monitor::MonitorHandle) -> monitor_sleep::MonitorId {
     use winit::platform::windows::MonitorHandleExtWindows;
+    let position = monitor.position();
+    let size = monitor.size();
     monitor_sleep::MonitorId {
         handle: monitor.hmonitor() as isize,
         name: monitor.native_id(),
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
     }
 }

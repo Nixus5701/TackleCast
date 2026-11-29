@@ -58,6 +58,29 @@ pub struct MonitorSleepSettings {
     pub delay_secs: u32,
     /// Only while TackleCast is fullscreen.
     pub fullscreen_only: bool,
+    pub method: SleepMethod,
+}
+
+/// How the other monitors are darkened (see `monitor_sleep`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SleepMethod {
+    /// Black window plus DDC/CI brightness 0. Works with every monitor.
+    #[default]
+    Blackout,
+    /// DDC/CI standby. Real sleep, but many monitors wake back up.
+    Standby,
+}
+
+impl SleepMethod {
+    pub const ALL: [Self; 2] = [Self::Blackout, Self::Standby];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blackout => "Black screen + dim backlight",
+            Self::Standby => "DDC/CI standby (some monitors wake back up)",
+        }
+    }
 }
 
 impl MonitorSleepSettings {
@@ -70,7 +93,7 @@ impl MonitorSleepSettings {
 
 impl Default for MonitorSleepSettings {
     fn default() -> Self {
-        Self { enabled: false, delay_secs: 10, fullscreen_only: true }
+        Self { enabled: false, delay_secs: 10, fullscreen_only: true, method: SleepMethod::Blackout }
     }
 }
 
@@ -447,7 +470,9 @@ mod tests {
     #[test]
     fn monitor_sleep_defaults_off_and_fullscreen_only() {
         let old: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.monitor_sleep, MonitorSleepSettings { enabled: false, delay_secs: 10, fullscreen_only: true });
+        assert_eq!(old.monitor_sleep, MonitorSleepSettings {
+            enabled: false, delay_secs: 10, fullscreen_only: true, method: SleepMethod::Blackout,
+        });
         let saved: Settings = serde_json::from_str(r#"{"monitor_sleep":{"enabled":true,"delay_secs":5}}"#).unwrap();
         assert!(saved.monitor_sleep.enabled && saved.monitor_sleep.fullscreen_only);
         assert_eq!(saved.monitor_sleep.delay().as_secs(), 5);

@@ -499,9 +499,9 @@ fn draw_menu(
                         let sleep = &mut draft.monitor_sleep;
                         ui.add(Checkbox::new(
                             &mut sleep.enabled,
-                            RichText::new("Sleep Other Monitors").color(COLOR_TEXT_PRIMARY),
+                            RichText::new("Darken Other Monitors").color(COLOR_TEXT_PRIMARY),
                         ))
-                        .on_hover_text("Puts every monitor TackleCast is not on into standby (sleep, not power-off) over DDC/CI, so Windows keeps your desktop layout and primary monitor. They wake when you leave fullscreen, turn this off, or exit.");
+                        .on_hover_text("Darkens every monitor TackleCast is not on without turning it off, so Windows keeps your desktop layout and primary monitor. Black screen + dim backlight covers the monitor with black and turns its brightness to 0 over DDC/CI. They come back when you leave fullscreen, turn this off, or exit.");
                         if sleep.enabled {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("After").color(COLOR_TEXT_SECONDARY));
@@ -513,6 +513,14 @@ fn draw_menu(
                                 &mut sleep.fullscreen_only,
                                 RichText::new("Only While Fullscreen").color(COLOR_TEXT_PRIMARY),
                             ));
+                            ComboBox::from_id_salt("monitor_sleep_method")
+                                .width(ui.available_width())
+                                .selected_text(sleep.method.label())
+                                .show_ui(ui, |ui| {
+                                    for method in crate::settings::SleepMethod::ALL {
+                                        ui.selectable_value(&mut sleep.method, method, method.label());
+                                    }
+                                });
                             if !monitor_sleep_status.is_empty() {
                                 ui.label(RichText::new(monitor_sleep_status).small().color(COLOR_TEXT_SECONDARY));
                             }

@@ -1,22 +1,30 @@
-# Sleep other monitors
+# Darken other monitors
 
-**Esc → Display → Sleep Other Monitors.** After the chosen delay (5, 10 or 15 s), every monitor except the one TackleCast is on goes into standby. With **Only While Fullscreen** ticked (the default), this happens only while TackleCast is fullscreen (F11).
+**Esc → Display → Darken Other Monitors.** After the chosen delay (5, 10 or 15 s), every monitor except the one TackleCast is on is darkened. With **Only While Fullscreen** ticked (the default), this happens only while TackleCast is fullscreen (F11).
 
-The other monitors wake again when you:
+The other monitors come back when you:
 - leave fullscreen, if "Only While Fullscreen" is on;
 - turn the option off;
 - minimize TackleCast;
 - exit TackleCast.
 
-If TackleCast moves to a different monitor, everything wakes and the timer starts again.
+If TackleCast moves to a different monitor, everything is restored and the timer starts again.
 
-## Sleep, not power-off
+## Methods
 
-TackleCast sends each monitor the DDC/CI command for VESA power mode "DPM off" (VCP 0xD6 = 4). DDC/CI is the control channel over the video cable that monitors use for brightness and similar settings, and "DPM off" is the same standby state Windows uses when it sleeps the displays. The monitor stays attached to Windows, so the desktop layout, window positions and primary monitor don't change. TackleCast never sends the hard power-off command (0xD6 = 5), because some monitors then disconnect from Windows, which makes Windows rearrange the desktop and pick a new primary monitor.
+**Black screen + dim backlight** (default). This method never changes the monitor's power state, so the monitor can't wake back up, and Windows keeps the desktop layout and primary monitor.
 
-## Requirements and limits
+- A black, borderless, always-on-top window covers the monitor. It is hidden from the taskbar and Alt-Tab, and it never takes focus from TackleCast.
+- Over DDC/CI, TackleCast saves the monitor's brightness and sets it to 0. On an LCD that turns the backlight down to its minimum; on an OLED, black pixels are off. If the monitor doesn't accept DDC/CI brightness, only the black window is used, and the status line says so.
+- On restore, the window is removed and the exact saved brightness is set again.
+- The saved brightness is also written to `tacklecast_monitor_restore.json` next to the settings. If TackleCast doesn't exit cleanly, the next start restores the brightness and deletes the file.
 
-- **The monitor must support DDC/CI.** Most external monitors do, but some ship with it turned off; enable "DDC/CI" in the monitor's on-screen menu. If a monitor refuses the command, the status line under the option names it.
-- **Built-in laptop screens** have no DDC/CI and can't be slept this way.
-- **Some monitors wake themselves** because the PC is still sending them a picture. If a monitor flicks straight back on, it doesn't honour standby while it has a signal, and nothing more can be done from software without disconnecting it from Windows.
-- **If TackleCast crashes** while monitors are asleep, they stay asleep until you press their power button or move the mouse onto them, depending on the model. On a normal exit TackleCast always wakes them first.
+**DDC/CI standby.** This sends VESA power mode "DPM off" (VCP 0xD6 = 4), the standby state Windows uses when it sleeps the displays. It is real standby, but many monitors wake themselves within a second because the PC is still sending them a picture. Windows has no public way to stop the signal to one monitor without detaching it.
+
+The hard power-off command (0xD6 = 5) is never sent, because some monitors then detach from Windows, which moves the primary display and rearranges the desktop.
+
+## Notes
+
+- **DDC/CI** must be enabled in the monitor's on-screen menu for the brightness dimming (and for standby).
+- **Built-in laptop screens** have no DDC/CI, so they only get the black window.
+- **Mouse:** the pointer can still move onto a darkened monitor, but clicks there don't reach the desktop underneath.
