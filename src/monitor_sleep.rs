@@ -15,6 +15,10 @@
 //! Hard power-off (0xD6 = 5) is never used: some monitors then detach from
 //! Windows, which moves the primary display and rearranges the desktop.
 //!
+//! Some monitors (or other monitor-control software) put the brightness back
+//! on their own after a while, so while a monitor is blacked out its
+//! brightness is checked every few seconds and set back to 0 if it changed.
+//!
 //! DDC/CI calls take tens of milliseconds, so all of this runs on a worker
 //! thread with its own message loop (it owns the black windows). Saved
 //! brightness is also written to a file and restored at the next start if
@@ -53,6 +57,11 @@ const VCP_POWER_MODE: u8 = 0xD6;
 const POWER_ON: u32 = 1;
 /// "DPM off": standby with the monitor still attached. Not 5 (hard off).
 const POWER_STANDBY: u32 = 4;
+/// How often a blacked-out monitor's brightness is checked.
+const BRIGHTNESS_CHECK: Duration = Duration::from_secs(5);
+/// Brightness resets logged per darkening, so a tug of war with another
+/// program doesn't flood the log.
+const MAX_LOGGED_RESETS: u32 = 10;
 
 /// Brightness to put back, also persisted in case TackleCast doesn't exit
 /// cleanly.
@@ -131,6 +140,8 @@ fn run(commands: Receiver<Command>, status: Sender<String>, restore_file: PathBu
     restore_leftovers(&restore_file);
     let mut darkened: Vec<Darkened> = Vec::new();
     let mut saved: Vec<SavedBrightness> = Vec::new();
+    let mut next_check = Instant::now() + BRIGHTNESS_CHECK;
+    let mut resets_logged = 0_u32;
     loop {
         // Short timeout so the black windows' messages keep being pumped.
         let command = match commands.recv_timeout(Duration::from_millis(50)) {
@@ -139,9 +150,15 @@ fn run(commands: Receiver<Command>, status: Sender<String>, restore_file: PathBu
             Err(RecvTimeoutError::Disconnected) => Some(Command::Quit),
         };
         platform::pump_messages();
+        if Instant::now() >= next_check {
+            keep_dimmed(&darkened, &saved, &mut resets_logged);
+            next_check = Instant::now() + BRIGHTNESS_CHECK;
+        }
         match command {
             None => {}
             Some(Command::Sleep(monitors, method)) => {
+                resets_logged = 0;
+                next_check = Instant::now() + BRIGHTNESS_CHECK;
                 let mut done = 0;
                 let mut notes = Vec::new();
                 for monitor in monitors {
@@ -237,6 +254,41 @@ fn darken(
             Ok((Some(window), note))
         }
     }
+}
+
+/// Sets the brightness of blacked-out monitors back to 0 if something else
+/// changed it.
+fn keep_dimmed(darkened: &[Darkened], saved: &[SavedBrightness], resets_logged: &mut u32) {
+    for entry in darkened.iter().filter(|d| d.method == SleepMethod::Blackout) {
+        let name = &entry.monitor.name;
+        if !saved.iter().any(|s| &s.device == name) {
+            continue; // no DDC/CI brightness on this monitor
+        }
+        let Ok(current) = platform::get_vcp_all(&entry.monitor, VCP_BRIGHTNESS) else { continue };
+        for (index, value) in raised_brightness(name, &current, saved) {
+            let result = platform::set_vcp(name, index, VCP_BRIGHTNESS, 0);
+            if *resets_logged < MAX_LOGGED_RESETS {
+                *resets_logged += 1;
+                match &result {
+                    Ok(()) => info!("brightness of {name} went back up to {value} (changed by the monitor or another program); dimmed it again"),
+                    Err(error) => warn!("brightness of {name} went back up to {value} and could not be dimmed again: {error}"),
+                }
+                if *resets_logged == MAX_LOGGED_RESETS {
+                    info!("further brightness resets of other monitors will not be logged");
+                }
+            }
+        }
+    }
+}
+
+/// Physical monitors of `device` whose brightness is no longer 0 although
+/// TackleCast dimmed them, with their current value.
+fn raised_brightness(device: &str, current: &[(usize, u32)], saved: &[SavedBrightness]) -> Vec<(usize, u32)> {
+    current
+        .iter()
+        .copied()
+        .filter(|&(index, value)| value != 0 && saved.iter().any(|s| s.device == device && s.index == index))
+        .collect()
 }
 
 fn restore_leftovers(restore_file: &PathBuf) {
@@ -523,6 +575,19 @@ mod tests {
         assert_eq!(timer.update(start + Duration::from_secs(6), true, Some(2), delay), SleepAction::WakeAll);
         assert_eq!(timer.update(start + Duration::from_secs(10), true, Some(2), delay), SleepAction::None);
         assert_eq!(timer.update(start + Duration::from_secs(11), true, Some(2), delay), SleepAction::SleepOthers(2));
+    }
+
+    #[test]
+    fn only_dimmed_monitors_that_went_back_up_are_redimmed() {
+        let saved = vec![
+            SavedBrightness { device: "A".into(), index: 0, value: 80 },
+            SavedBrightness { device: "A".into(), index: 1, value: 60 },
+        ];
+        assert_eq!(raised_brightness("A", &[(0, 0), (1, 100)], &saved), vec![(1, 100)]);
+        assert_eq!(raised_brightness("A", &[(0, 0), (1, 0)], &saved), vec![]);
+        // Never dimmed by us (no saved value): left alone.
+        assert_eq!(raised_brightness("A", &[(2, 100)], &saved), vec![]);
+        assert_eq!(raised_brightness("B", &[(0, 100)], &saved), vec![]);
     }
 
     #[test]
