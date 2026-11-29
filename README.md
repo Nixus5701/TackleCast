@@ -8,6 +8,8 @@ New: **hotkeys** (F6 Super Resolution, F7 artifact reduction, rebindable) and a 
 
 New: **Darken Other Monitors** (Display menu): black screen + dimmed backlight on every monitor TackleCast is not on, after 5/10/15 s, optionally only while fullscreen. See [docs/MONITOR-SLEEP.md](docs/MONITOR-SLEEP.md).
 
+New: **NVDEC hardware MJPEG decode** (auto-selected when fastest), a **gpu** stage in the latency overlay, and an **Ultra Low Latency** checkbox. See [docs/ULTRA-LOW-LATENCY.md](docs/ULTRA-LOW-LATENCY.md).
+
 This edition includes the capture fallback fix, latest-frame selection after display acquisition, and a Mailbox/Immediate presentation menu. See [docs/LATENCY-UPDATE.md](docs/LATENCY-UPDATE.md).
 
 # TackleCast

@@ -47,6 +47,9 @@ pub struct Settings {
     pub hotkeys: Hotkeys,
     #[serde(default)]
     pub monitor_sleep: MonitorSleepSettings,
+    /// Overrides every latency-costing setting; see `effective`.
+    #[serde(default)]
+    pub ultra_low_latency: bool,
 }
 
 /// Standby for the monitors TackleCast is not on.
@@ -291,6 +294,7 @@ impl Default for Settings {
             detailed_overlay: false,
             hotkeys: Hotkeys::default(),
             monitor_sleep: MonitorSleepSettings::default(),
+            ultra_low_latency: false,
         }
     }
 }
@@ -316,6 +320,20 @@ impl Settings {
         let json = serde_json::to_string_pretty(self)
             .expect("settings serialization should not fail");
         fs::write(path, json)
+    }
+
+    /// The settings actually applied. With Ultra Low Latency on, every
+    /// setting that adds latency is forced to its fastest tear-free value;
+    /// the user's own choices stay stored and return when it is turned off.
+    pub fn effective(&self) -> Settings {
+        let mut settings = self.clone();
+        if settings.ultra_low_latency {
+            settings.presentation_mode = PresentationMode::MailboxLowLatency;
+            settings.scaling_filter = ScaleFilter::Bilinear;
+            settings.request_super_resolution = false;
+            settings.image_adjustments.artifact_reduction_enabled = false;
+        }
+        settings
     }
 
     pub fn get_fps(&self) -> u32 {
@@ -350,6 +368,10 @@ impl Settings {
         self.fps_mode = new_fps_mode.to_string();
     }
 }
+
+/// What Ultra Low Latency locks, for the menu and docs.
+pub const ULTRA_LOW_LATENCY_LOCKS: &str =
+    "Presentation mode → Mailbox (low latency), scaling filter → Bilinear, Super Resolution → off, MJPEG artifact reduction → off";
 
 pub fn get_capture_config(resolution: &str, fps: u32) -> CaptureConfig {
     let (width, height) = match resolution {
@@ -476,6 +498,30 @@ mod tests {
         let saved: Settings = serde_json::from_str(r#"{"monitor_sleep":{"enabled":true,"delay_secs":5}}"#).unwrap();
         assert!(saved.monitor_sleep.enabled && saved.monitor_sleep.fullscreen_only);
         assert_eq!(saved.monitor_sleep.delay().as_secs(), 5);
+    }
+
+    #[test]
+    fn ultra_low_latency_forces_fast_settings_and_keeps_the_users_own() {
+        let mut settings = Settings {
+            presentation_mode: PresentationMode::Mailbox,
+            scaling_filter: ScaleFilter::Lanczos,
+            request_super_resolution: true,
+            ..Settings::default()
+        };
+        settings.image_adjustments.artifact_reduction = 200.0;
+        assert_eq!(settings.effective(), settings);
+        settings.ultra_low_latency = true;
+        let effective = settings.effective();
+        assert_eq!(effective.presentation_mode, PresentationMode::MailboxLowLatency);
+        assert_eq!(effective.scaling_filter, ScaleFilter::Bilinear);
+        assert!(!effective.request_super_resolution);
+        assert!(!effective.image_adjustments.artifact_reduction_enabled);
+        // The stored choices are untouched, so turning it off restores them.
+        assert_eq!(settings.scaling_filter, ScaleFilter::Lanczos);
+        assert!(settings.request_super_resolution);
+        assert_eq!(effective.image_adjustments.artifact_reduction, 200.0);
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.ultra_low_latency);
     }
 
     #[test]

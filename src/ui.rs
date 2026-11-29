@@ -170,7 +170,7 @@ impl UiState {
             .handle_platform_output(window, full_output.platform_output);
 
         if self.menu_open {
-            ui_output.image_preview = Some(self.draft_settings.image_adjustments);
+            ui_output.image_preview = Some(self.draft_settings.effective().image_adjustments);
         }
         if ui_output.apply_settings.is_some() {
             self.menu_open = false;
@@ -364,41 +364,63 @@ fn draw_menu(
                             fps_mode_combo(&mut columns[1], &mut draft.fps_mode);
                         });
 
-                        ui.label("Presentation mode");
-                        ComboBox::from_id_salt("presentation_mode")
-                            .selected_text(draft.presentation_mode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in PresentationMode::ALL {
-                                    ui.selectable_value(&mut draft.presentation_mode, mode, mode.label());
-                                }
-                            });
+                        ui.add(Checkbox::new(
+                            &mut draft.ultra_low_latency,
+                            RichText::new("Ultra Low Latency").strong().color(COLOR_ACCENT),
+                        ))
+                        .on_hover_text("Forces the lowest-latency tear-free configuration. Locked settings are greyed out; your own choices come back when you untick this.");
+                        let locked = draft.ultra_low_latency;
+                        if locked {
+                            ui.label(RichText::new(format!("Locked: {}.", crate::settings::ULTRA_LOW_LATENCY_LOCKS)).small().color(COLOR_TEXT_SECONDARY));
+                        }
+                        // While locked, the widgets show (greyed out) the forced
+                        // values instead of the stored ones.
+                        let mut forced = draft.effective();
+                        let presentation = if locked { &mut forced.presentation_mode } else { &mut draft.presentation_mode };
+                        let scaling = if locked { &mut forced.scaling_filter } else { &mut draft.scaling_filter };
+                        let super_resolution = if locked { &mut forced.request_super_resolution } else { &mut draft.request_super_resolution };
+                        let artifact_enabled = if locked {
+                            &mut forced.image_adjustments.artifact_reduction_enabled
+                        } else {
+                            &mut draft.image_adjustments.artifact_reduction_enabled
+                        };
+
+                        ui.add_enabled_ui(!locked, |ui| {
+                            ui.label("Presentation mode");
+                            ComboBox::from_id_salt("presentation_mode")
+                                .selected_text(presentation.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in PresentationMode::ALL {
+                                        ui.selectable_value(&mut *presentation, mode, mode.label());
+                                    }
+                                });
+                        });
                         ui.label(RichText::new("Low-latency Mailbox is tear-free: it always shows the newest frame without waiting for vblank or letting frames queue on the GPU. Immediate permits tearing. Mailbox modes fall back to VSync, never to tearing.").small().color(COLOR_TEXT_SECONDARY));
 
-                        scaling_filter_combo(
-                            ui,
-                            "Scaling Filter",
-                            &mut draft.scaling_filter
-                        );
+                        ui.add_enabled_ui(!locked, |ui| {
+                            scaling_filter_combo(ui, "Scaling Filter", &mut *scaling);
+                        });
 
-                        ui.checkbox(&mut draft.image_adjustments.artifact_reduction_enabled,
+                        ui.add_enabled(!locked, Checkbox::new(&mut *artifact_enabled,
                             format!("MJPEG artifact reduction ({})",
-                                hotkeys::display_name(&draft.hotkeys.artifact_reduction)));
-                        ui.add_enabled(draft.image_adjustments.artifact_reduction_enabled,
+                                hotkeys::display_name(&draft.hotkeys.artifact_reduction))));
+                        ui.add_enabled(*artifact_enabled,
                             Slider::new(&mut draft.image_adjustments.artifact_reduction, 0.0..=200.0)
                                 .text("Strength").suffix("%").step_by(5.0))
                             .on_hover_text("Removes JPEG blocking, ringing and mosquito noise using the stream's own quantization tables; it never removes more than the encoder could have added. 0% is off, 100% the tuned default. Applied before Super Resolution. Live preview.");
                         ui.label(RichText::new(artifact_reduction_status).small().color(COLOR_TEXT_SECONDARY));
 
                         ui.add_enabled(
-                            cfg!(all(windows, feature = "rtx-vsr")),
-                            Checkbox::new(&mut draft.request_super_resolution, format!("Request Super Resolution (NVIDIA RTX) ({})",
+                            cfg!(all(windows, feature = "rtx-vsr")) && !locked,
+                            Checkbox::new(&mut *super_resolution, format!("Request Super Resolution (NVIDIA RTX) ({})",
                                 hotkeys::display_name(&draft.hotkeys.super_resolution))),
                         ).on_hover_text("Reduces compression artifacts and enhances video. Adds GPU work. Enable RTX Video Super Resolution in NVIDIA settings.");
-                        if draft.request_super_resolution {
+                        let super_resolution_on = *super_resolution;
+                        if super_resolution_on {
                             ui.label(RichText::new(super_resolution_status).small().color(COLOR_TEXT_SECONDARY));
                         }
 
-                        ui.add_enabled(draft.request_super_resolution,
+                        ui.add_enabled(super_resolution_on,
                             Slider::new(&mut draft.image_adjustments.vsr_sharpness, 0.0..=100.0)
                                 .text("VSR sharpness").suffix("%").step_by(1.0))
                             .on_hover_text("Post-VSR filter: 0% softer, 50% unchanged (default), 100% sharper. Applies only when the enhanced video is displayed.");

@@ -310,12 +310,13 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         let window = Arc::new(Self::create_window(event_loop));
+        let effective = self.settings.effective();
         let renderer = match pollster::block_on(Renderer::new(
             window.clone(),
-            self.settings.scaling_filter,
-            self.settings.request_super_resolution,
-            self.settings.presentation_mode,
-            self.settings.image_adjustments,
+            effective.scaling_filter,
+            effective.request_super_resolution,
+            effective.presentation_mode,
+            effective.image_adjustments,
         )) {
             Ok(renderer) => renderer,
             Err(error) => {
@@ -660,7 +661,11 @@ impl App {
             || old_settings.audio_input != self.settings.audio_input
             || old_settings.audio_output != self.settings.audio_output;
 
-        let scaling_changed = old_settings.scaling_filter != self.settings.scaling_filter;
+        // Renderer-facing values come from the effective settings, so Ultra
+        // Low Latency overrides apply and lift cleanly.
+        let old_effective = old_settings.effective();
+        let effective = self.settings.effective();
+        let scaling_changed = old_effective.scaling_filter != effective.scaling_filter;
 
         if video_changed {
             if let Some(capture) = &mut self.capture {
@@ -676,25 +681,25 @@ impl App {
             self.audio.set_volume(self.settings.volume);
         }
 
-        if old_settings.request_super_resolution != self.settings.request_super_resolution {
+        if old_effective.request_super_resolution != effective.request_super_resolution {
             if let Some(renderer) = &mut self.renderer {
-                renderer.set_super_resolution(self.settings.request_super_resolution);
+                renderer.set_super_resolution(effective.request_super_resolution);
             }
         }
 
-        if old_settings.presentation_mode != self.settings.presentation_mode {
+        if old_effective.presentation_mode != effective.presentation_mode {
             if let Some(renderer) = &mut self.renderer {
-                renderer.set_presentation_mode(self.settings.presentation_mode);
+                renderer.set_presentation_mode(effective.presentation_mode);
             }
         }
 
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_image_adjustments(self.settings.image_adjustments);
+            renderer.set_image_adjustments(effective.image_adjustments);
         }
 
         if scaling_changed {
             if let Some(renderer) = &mut self.renderer {
-                renderer.set_scale_filter(self.settings.scaling_filter);
+                renderer.set_scale_filter(effective.scaling_filter);
             }
         }
     }
@@ -744,6 +749,13 @@ impl App {
     }
 
     fn run_hotkey(&mut self, action: hotkeys::HotkeyAction) {
+        if self.settings.ultra_low_latency {
+            self.toast = Some(("Locked by Ultra Low Latency".to_owned(), Instant::now()));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
         let mut settings = self.settings.clone();
         let message = match action {
             hotkeys::HotkeyAction::SuperResolution => {
@@ -778,7 +790,7 @@ impl App {
             height: self.latest_stats.map(|stats| stats.height),
             fps: self.latest_stats.map(|stats| stats.fps),
             show_overlay: self.settings.show_overlay && !self.is_minimized,
-            filter: self.settings.scaling_filter,
+            filter: self.settings.effective().scaling_filter,
             detailed: self.settings.detailed_overlay,
             status_message,
             status_is_alert: self.latest_error.is_some() || self.latest_stats.is_none(),
